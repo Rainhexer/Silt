@@ -678,6 +678,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         key(if Tab::all().len() == 6 { "Tab / 1-6" } else { "Tab / 1-5" }, "switch tabs (Shift-Tab goes back)"),
         key("Space", "mark / unmark in any list tab"),
         key("⏎", "review & clean everything marked, all tabs"),
+        key("x", "cancel a running cleanup (Silt keeps running)"),
         key("?", "this help"),
         key("q / Ctrl-c", "quit"),
         Line::default(),

@@ -14,7 +14,7 @@ use super::{spinner, titled_block};
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     let title = if app.cleanup_running {
-        format!("Log {} cleanup running…", spinner(app))
+        format!("Log {} cleanup running… (x to cancel)", spinner(app))
     } else {
         format!("Log — {} lines", app.log.len())
     };

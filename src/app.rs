@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -211,6 +212,9 @@ pub struct App {
     session_label: String,
     cleanup_rx: Option<Receiver<CleanupMsg>>,
     pub cleanup_running: bool,
+    /// Set by the cancel key (`x`); the cleanup worker checks it between
+    /// items and between individual file deletions. Fresh per run.
+    cleanup_cancel: Arc<AtomicBool>,
     reclaimed_this_run: u64,
     /// Targets that reported at least one error in the current run.
     cleanup_failures: usize,
@@ -284,6 +288,7 @@ impl App {
             log_scroll: 0,
             cleanup_rx: None,
             cleanup_running: false,
+            cleanup_cancel: Arc::new(AtomicBool::new(false)),
             reclaimed_this_run: 0,
             cleanup_failures: 0,
             session_reclaimed: 0,
@@ -783,7 +788,14 @@ impl App {
                 let failures = std::mem::take(&mut self.cleanup_failures);
                 // Don't report a tidy success when part of the selection never
                 // got deleted — the shortfall is the whole story.
-                if failures > 0 {
+                if self.cleanup_cancel.load(Ordering::Relaxed) {
+                    let msg = format!(
+                        "Cleanup cancelled — reclaimed {} before stopping.",
+                        crate::ui::human(reclaimed)
+                    );
+                    self.push_log(msg.clone());
+                    self.set_status(StatusKind::Warn, msg);
+                } else if failures > 0 {
                     let msg = format!(
                         "Reclaimed {} — {failures} item(s) failed, see Log tab.",
                         crate::ui::human(reclaimed)
@@ -797,7 +809,11 @@ impl App {
                 } else {
                     self.set_status(StatusKind::Warn, "Cleanup finished — see Log tab for details.");
                 }
-                self.push_log("--- cleanup finished ---");
+                self.push_log(if self.cleanup_cancel.load(Ordering::Relaxed) {
+                    "--- cleanup cancelled ---"
+                } else {
+                    "--- cleanup finished ---"
+                });
             }
         }
     }
@@ -887,6 +903,10 @@ impl App {
         match code {
             KeyCode::Char('q') => {
                 self.should_quit = true;
+                return;
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') if self.cleanup_running => {
+                self.cancel_cleanup();
                 return;
             }
             KeyCode::Char('?') => {
@@ -1175,6 +1195,17 @@ impl App {
             || self.selected_targets().iter().any(|t| t.needs_sudo())
             || self.pkg_marked_needs_root()
             || self.app_marked_needs_root()
+    }
+
+    /// Global cancel key: ask the running cleanup to stop. The worker stops
+    /// within one file deletion; a package-manager command already running is
+    /// allowed to finish its step so its database is never left half-written.
+    fn cancel_cleanup(&mut self) {
+        if self.cleanup_cancel.swap(true, Ordering::Relaxed) {
+            return; // already cancelling
+        }
+        self.push_log("!! cancel requested — stopping after the current step…");
+        self.set_status(StatusKind::Busy, "Cancelling cleanup…");
     }
 
     /// Global clean key: open the confirm dialog covering every selection.
@@ -1902,10 +1933,12 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.cleanup_rx = Some(rx);
         self.cleanup_running = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cleanup_cancel = cancel.clone();
         self.reclaimed_this_run = 0;
         self.cleanup_failures = 0;
         self.push_log("--- executing cleanup ---");
-        self.set_status(StatusKind::Busy, "Executing cleanup…");
+        self.set_status(StatusKind::Busy, "Executing cleanup… (x to cancel)");
         self.tab = Tab::Log;
         std::thread::Builder::new()
             .name("silt-cleanup".into())
@@ -1914,21 +1947,22 @@ impl App {
                 // easily outlast the 15-minute default and would otherwise
                 // start failing partway through.
                 let _keepalive = crate::targets::SudoKeepalive::start();
-                if !marks.is_empty() {
+                let stop = || cancel.load(Ordering::Relaxed);
+                if !marks.is_empty() && !stop() {
                     let _ = tx.send(CleanupMsg::Line("-- directories --".into()));
-                    delete_marked_worker(&tx, marks, interactive);
+                    delete_marked_worker(&tx, marks, interactive, &cancel);
                 }
-                if !targets.is_empty() {
+                if !targets.is_empty() && !stop() {
                     let _ = tx.send(CleanupMsg::Line("-- targets --".into()));
-                    clean_targets_worker(&tx, targets, interactive);
+                    clean_targets_worker(&tx, targets, interactive, &cancel);
                 }
-                if !pkgs.is_empty() {
+                if !pkgs.is_empty() && !stop() {
                     let _ = tx.send(CleanupMsg::Line("-- packages --".into()));
-                    uninstall_pkgs_worker(&tx, pkgs, interactive);
+                    uninstall_pkgs_worker(&tx, pkgs, interactive, &cancel);
                 }
-                if !apps.is_empty() {
+                if !apps.is_empty() && !stop() {
                     let _ = tx.send(CleanupMsg::Line("-- apps --".into()));
-                    uninstall_apps_worker(&tx, apps, interactive);
+                    uninstall_apps_worker(&tx, apps, interactive, &cancel);
                 }
                 let _ = tx.send(CleanupMsg::AllDone);
             })
@@ -1939,9 +1973,17 @@ impl App {
 // ---- cleanup workers (run on the cleanup thread) ----
 
 /// Run every selected registry target, measuring real reclaim per target.
-fn clean_targets_worker(tx: &Sender<CleanupMsg>, targets: Vec<CleanupTarget>, interactive: bool) {
+fn clean_targets_worker(
+    tx: &Sender<CleanupMsg>,
+    targets: Vec<CleanupTarget>,
+    interactive: bool,
+    cancel: &AtomicBool,
+) {
     let mut failures = 0usize;
     for target in targets {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let _ = tx.send(CleanupMsg::Line(format!(">> {}", target.label)));
         // Measure real occupancy before deleting so the reported reclaim
         // reflects what actually got freed, not the pre-run estimate.
@@ -1961,7 +2003,7 @@ fn clean_targets_worker(tx: &Sender<CleanupMsg>, targets: Vec<CleanupTarget>, in
         // The log is emitted whether or not the target failed — the command
         // line and its stderr are the only way to see why something didn't
         // get deleted.
-        let outcome = target.execute(interactive);
+        let outcome = target.execute_cancellable(interactive, cancel);
         for l in &outcome.log {
             let _ = tx.send(CleanupMsg::Line(format!("   {l}")));
         }
@@ -1996,9 +2038,17 @@ fn clean_targets_worker(tx: &Sender<CleanupMsg>, targets: Vec<CleanupTarget>, in
 }
 
 /// Delete every hand-marked path from the Directories tab.
-fn delete_marked_worker(tx: &Sender<CleanupMsg>, marks: Vec<Mark>, interactive: bool) {
+fn delete_marked_worker(
+    tx: &Sender<CleanupMsg>,
+    marks: Vec<Mark>,
+    interactive: bool,
+    cancel: &AtomicBool,
+) {
     let am_root = crate::targets::is_root();
     for m in marks {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let display = m.path.display().to_string();
         let _ = tx.send(CleanupMsg::Line(format!(">> {display}")));
         // `remove_marked` tries the direct filesystem removal and escalates
@@ -2010,6 +2060,7 @@ fn delete_marked_worker(tx: &Sender<CleanupMsg>, marks: Vec<Mark>, interactive: 
             &m.path,
             am_root || !path_needs_root(&m.path),
             interactive,
+            cancel,
         );
         match result {
             Ok(()) => {
@@ -2025,7 +2076,8 @@ fn delete_marked_worker(tx: &Sender<CleanupMsg>, marks: Vec<Mark>, interactive: 
                 let _ = tx.send(CleanupMsg::Line(format!("   ERROR: {e:#}")));
                 let _ = tx.send(CleanupMsg::TargetDone {
                     id: format!("\0mark:{display}"),
-                    ok: false,
+                    // A user cancel isn't a failure to report.
+                    ok: cancel.load(Ordering::Relaxed),
                     reclaimed: 0,
                     new_size: None,
                 });
@@ -2037,9 +2089,17 @@ fn delete_marked_worker(tx: &Sender<CleanupMsg>, marks: Vec<Mark>, interactive: 
 /// Uninstall every marked package. After a successful uninstall of a system
 /// package, exact-name per-user leftovers (`platform::leftover_dirs`)
 /// are purged too.
-fn uninstall_pkgs_worker(tx: &Sender<CleanupMsg>, pkgs: Vec<Package>, interactive: bool) {
+fn uninstall_pkgs_worker(
+    tx: &Sender<CleanupMsg>,
+    pkgs: Vec<Package>,
+    interactive: bool,
+    cancel: &AtomicBool,
+) {
     let am_root = crate::targets::is_root();
     for pkg in pkgs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let _ = tx.send(CleanupMsg::Line(format!(
             ">> {} ({}, {})",
             pkg.name,
@@ -2123,18 +2183,26 @@ fn uninstall_pkgs_worker(tx: &Sender<CleanupMsg>, pkgs: Vec<Package>, interactiv
 /// Deep-uninstall every marked app: quit it if running, delete the bundle,
 /// then every leftover. Leftovers are only touched once the bundle is gone,
 /// so a failed uninstall never strips a still-installed app of its data.
-fn uninstall_apps_worker(tx: &Sender<CleanupMsg>, apps: Vec<InstalledApp>, interactive: bool) {
+fn uninstall_apps_worker(
+    tx: &Sender<CleanupMsg>,
+    apps: Vec<InstalledApp>,
+    interactive: bool,
+    cancel: &AtomicBool,
+) {
     let am_root = crate::targets::is_root();
     let send = |l: String| {
         let _ = tx.send(CleanupMsg::Line(l));
     };
     let remove = |p: &std::path::Path| {
-        crate::targets::remove_marked(p, am_root || !path_needs_root(p), interactive)
+        crate::targets::remove_marked(p, am_root || !path_needs_root(p), interactive, cancel)
     };
     let app_roots: Vec<PathBuf> = std::iter::once(PathBuf::from("/Applications"))
         .chain(dirs::home_dir().map(|h| h.join("Applications")))
         .collect();
     for app in apps {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         send(format!(
             ">> {} ({}, {} leftover item(s))",
             app.name,
@@ -2172,6 +2240,9 @@ fn uninstall_apps_worker(tx: &Sender<CleanupMsg>, apps: Vec<InstalledApp>, inter
         let mut ok = true;
         let mut skipped = 0usize;
         for l in &app.leftovers {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             if let Some(why) = l.blocked {
                 send(format!("   skipped {} ({why})", l.path.display()));
                 skipped += 1;

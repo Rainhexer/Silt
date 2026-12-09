@@ -182,22 +182,44 @@ impl CleanupTarget {
     /// credentials); `false` uses `sudo -n`, which fails fast instead of
     /// blocking on a prompt the user can't see behind the TUI.
     pub fn execute(&self, interactive_sudo: bool) -> ExecOutcome {
+        self.execute_cancellable(interactive_sudo, &AtomicBool::new(false))
+    }
+
+    /// [`execute`](Self::execute), stopping early once `cancel` is set.
+    /// File deletion checks the flag between every entry, so even a huge tree
+    /// on a slow (network) filesystem stops within one unlink. External
+    /// commands (package managers, docker) are left to finish their current
+    /// step — killing them mid-transaction can corrupt their state.
+    pub fn execute_cancellable(&self, interactive_sudo: bool, cancel: &AtomicBool) -> ExecOutcome {
         let mut out = ExecOutcome::default();
+        if cancel.load(Ordering::Relaxed) {
+            out.cancelled = true;
+            return out;
+        }
         match &self.action {
             CleanupAction::DeletePathContents(paths) => {
                 for path in paths {
-                    delete_contents(path, interactive_sudo, &mut out);
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    delete_contents(path, interactive_sudo, cancel, &mut out);
                 }
             }
             CleanupAction::DeletePaths(paths) => {
                 for path in paths {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if path.symlink_metadata().is_err() {
                         continue;
                     }
-                    match remove_path(path, interactive_sudo) {
+                    match remove_path(path, interactive_sudo, cancel) {
                         Removal::Removed => out.log.push(format!("removed {}", path.display())),
                         Removal::RemovedAsRoot => {
                             out.log.push(format!("removed {} (as root)", path.display()))
+                        }
+                        Removal::Cancelled => {
+                            out.log.push(format!("cancelled while removing {}", path.display()))
                         }
                         Removal::Failed(e) => {
                             out.errors.push(format!("{}: {e:#}", path.display()));
@@ -242,6 +264,7 @@ impl CleanupTarget {
                 }
             }
         }
+        out.cancelled = cancel.load(Ordering::Relaxed);
         out
     }
 }
@@ -252,6 +275,9 @@ impl CleanupTarget {
 pub struct ExecOutcome {
     pub log: Vec<String>,
     pub errors: Vec<String>,
+    /// The user cancelled the run while (or before) this target executed;
+    /// whatever was deleted so far stays deleted.
+    pub cancelled: bool,
 }
 
 impl ExecOutcome {
@@ -301,25 +327,74 @@ fn is_sudo_auth_failure(stderr: &str) -> bool {
 enum Removal {
     Removed,
     RemovedAsRoot,
+    /// Stopped by the user partway through; the path may be half-deleted.
+    Cancelled,
     Failed(anyhow::Error),
+}
+
+fn cancelled_err() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")
+}
+
+/// `remove_dir_all` that checks `cancel` before every entry. Never follows
+/// symlinks (they are unlinked, not traversed). Entries that vanish under us
+/// count as removed.
+fn remove_tree(root: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
+    use std::io::ErrorKind::NotFound;
+    let ok_if_gone = |r: std::io::Result<()>| match r {
+        Err(e) if e.kind() == NotFound => Ok(()),
+        r => r,
+    };
+    // (path, children already queued) — a post-order walk on an explicit
+    // stack, so a deep tree can't overflow ours.
+    let mut stack = vec![(root.to_path_buf(), false)];
+    while let Some((path, expanded)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled_err());
+        }
+        if expanded {
+            ok_if_gone(std::fs::remove_dir(&path))?;
+            continue;
+        }
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_dir() {
+            let rd = match std::fs::read_dir(&path) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            stack.push((path, true));
+            for entry in rd {
+                stack.push((entry?.path(), false));
+            }
+        } else {
+            ok_if_gone(std::fs::remove_file(&path))?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove a file or directory, escalating to `sudo rm -rf` when the direct
 /// removal fails and the path is still there. Root-owned files inside an
 /// otherwise-ours cache directory are the common case: `remove_dir_all` fails
 /// partway with EACCES or "Directory not empty", and only root can finish.
-fn remove_path(path: &Path, interactive_sudo: bool) -> Removal {
+fn remove_path(path: &Path, interactive_sudo: bool, cancel: &AtomicBool) -> Removal {
     let is_dir = path
         .symlink_metadata()
         .map(|m| m.file_type().is_dir())
         .unwrap_or(false);
     let first = if is_dir {
-        std::fs::remove_dir_all(path)
+        remove_tree(path, cancel)
     } else {
         std::fs::remove_file(path)
     };
     match first {
         Ok(()) => Removal::Removed,
+        Err(_) if cancel.load(Ordering::Relaxed) => Removal::Cancelled,
         Err(e) => {
             // Vanished under us (another process, or a partial remove that
             // finished the job) — nothing left to do.
@@ -331,15 +406,19 @@ fn remove_path(path: &Path, interactive_sudo: bool) -> Removal {
             // write permission and retry before reaching for sudo.
             if is_dir
                 && make_tree_writable(path)
-                && (std::fs::remove_dir_all(path).is_ok() || path.symlink_metadata().is_err())
+                && (remove_tree(path, cancel).is_ok() || path.symlink_metadata().is_err())
             {
                 return Removal::Removed;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Removal::Cancelled;
             }
             if is_root() {
                 return Removal::Failed(anyhow::anyhow!("{e}"));
             }
-            match sudo_rm(path, interactive_sudo) {
+            match sudo_rm(path, interactive_sudo, cancel) {
                 Ok(()) => Removal::RemovedAsRoot,
+                Err(_) if cancel.load(Ordering::Relaxed) => Removal::Cancelled,
                 Err(se) => Removal::Failed(anyhow::anyhow!("{e}; sudo fallback: {se:#}")),
             }
         }
@@ -375,30 +454,85 @@ fn make_tree_writable(root: &Path) -> bool {
 /// escalating to sudo when the direct removal can't finish. `try_direct` is
 /// false when the path is already known to belong to another user, so the
 /// doomed filesystem call is skipped.
-pub fn remove_marked(path: &Path, try_direct: bool, interactive_sudo: bool) -> Result<()> {
+pub fn remove_marked(
+    path: &Path,
+    try_direct: bool,
+    interactive_sudo: bool,
+    cancel: &AtomicBool,
+) -> Result<()> {
     if path.symlink_metadata().is_err() {
         return Ok(());
     }
     if !try_direct {
-        return sudo_rm(path, interactive_sudo);
+        return sudo_rm(path, interactive_sudo, cancel);
     }
-    match remove_path(path, interactive_sudo) {
+    match remove_path(path, interactive_sudo, cancel) {
         Removal::Removed | Removal::RemovedAsRoot => Ok(()),
+        Removal::Cancelled => bail!("cancelled"),
         Removal::Failed(e) => Err(e),
     }
 }
 
-fn sudo_rm(path: &Path, interactive_sudo: bool) -> Result<()> {
+/// Run a command to completion like `Command::output`, but stop it with
+/// SIGTERM once `cancel` is set. SIGTERM (not SIGKILL) matters for `sudo`:
+/// sudo relays it to the root child, whereas a SIGKILLed sudo would leave
+/// that child running. Only for commands safe to interrupt (`rm`, `find`).
+fn output_cancellable(
+    cmd: &mut std::process::Command,
+    cancel: &AtomicBool,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        // Match `Command::output`: the child never reads our terminal.
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Drain both pipes on helper threads so a chatty child can't block on a
+    // full pipe while we poll.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_t = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_t = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let mut signalled = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if !signalled && cancel.load(Ordering::Relaxed) {
+            // SAFETY: plain kill(2) on our own child's pid.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            signalled = true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out_t.join().unwrap_or_default(),
+        stderr: err_t.join().unwrap_or_default(),
+    })
+}
+
+fn sudo_rm(path: &Path, interactive_sudo: bool, cancel: &AtomicBool) -> Result<()> {
     guard_recursive_delete(path)?;
     let mut cmd = std::process::Command::new("sudo");
     if !interactive_sudo {
         cmd.arg("-n");
     }
-    let output = cmd
-        .args(["rm", "-rf", "--"])
-        .arg(path)
-        .output()
+    cmd.args(["rm", "-rf", "--"]).arg(path);
+    let output = output_cancellable(&mut cmd, cancel)
         .with_context(|| format!("running sudo rm on {}", path.display()))?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("cancelled");
+    }
     if output.status.success() {
         return Ok(());
     }
@@ -426,7 +560,7 @@ fn guard_recursive_delete(path: &Path) -> Result<()> {
 
 /// Empty a directory without removing it. Failures are recorded per entry so
 /// one unreadable subdirectory can't strand the other forty-five.
-fn delete_contents(dir: &Path, interactive_sudo: bool, out: &mut ExecOutcome) {
+fn delete_contents(dir: &Path, interactive_sudo: bool, cancel: &AtomicBool, out: &mut ExecOutcome) {
     if !dir.is_dir() {
         return;
     }
@@ -440,8 +574,11 @@ fn delete_contents(dir: &Path, interactive_sudo: bool, out: &mut ExecOutcome) {
                 out.log.push(format!("! reading {}: {e}", dir.display()));
                 return;
             }
-            match sudo_empty_dir(dir, interactive_sudo) {
+            match sudo_empty_dir(dir, interactive_sudo, cancel) {
                 Ok(()) => out.log.push(format!("emptied {} (as root)", dir.display())),
+                Err(_) if cancel.load(Ordering::Relaxed) => {
+                    out.log.push(format!("cancelled while emptying {} (as root)", dir.display()))
+                }
                 Err(se) => {
                     out.errors
                         .push(format!("reading {}: {e}; sudo fallback: {se:#}", dir.display()));
@@ -457,10 +594,19 @@ fn delete_contents(dir: &Path, interactive_sudo: bool, out: &mut ExecOutcome) {
     let mut removed = 0u64;
     let mut as_root = 0u64;
     let mut failed = 0u64;
+    let mut cancelled = false;
     for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         let path = entry.path();
-        match remove_path(&path, interactive_sudo) {
+        match remove_path(&path, interactive_sudo, cancel) {
             Removal::Removed => removed += 1,
+            Removal::Cancelled => {
+                cancelled = true;
+                break;
+            }
             Removal::RemovedAsRoot => {
                 removed += 1;
                 as_root += 1;
@@ -479,24 +625,29 @@ fn delete_contents(dir: &Path, interactive_sudo: bool, out: &mut ExecOutcome) {
     if failed > 0 {
         line.push_str(&format!(", {failed} failed"));
     }
+    if cancelled {
+        line.push_str(", cancelled");
+    }
     line.push(')');
     out.log.push(line);
 }
 
 /// `sudo find <dir> -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +` — empties a
 /// directory the current user can't even read, keeping the directory itself.
-fn sudo_empty_dir(dir: &Path, interactive_sudo: bool) -> Result<()> {
+fn sudo_empty_dir(dir: &Path, interactive_sudo: bool, cancel: &AtomicBool) -> Result<()> {
     guard_recursive_delete(dir)?;
     let mut cmd = std::process::Command::new("sudo");
     if !interactive_sudo {
         cmd.arg("-n");
     }
-    let output = cmd
-        .arg("find")
+    cmd.arg("find")
         .arg(dir)
-        .args(["-mindepth", "1", "-maxdepth", "1", "-exec", "rm", "-rf", "--", "{}", "+"])
-        .output()
+        .args(["-mindepth", "1", "-maxdepth", "1", "-exec", "rm", "-rf", "--", "{}", "+"]);
+    let output = output_cancellable(&mut cmd, cancel)
         .with_context(|| format!("running sudo find on {}", dir.display()))?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("cancelled");
+    }
     if output.status.success() {
         return Ok(());
     }
@@ -578,7 +729,7 @@ mod tests {
             std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         // interactive_sudo=false => `sudo -n`, which must not be needed.
-        assert!(matches!(remove_path(&base.join("yay"), false), Removal::Removed));
+        assert!(matches!(remove_path(&base.join("yay"), false, &AtomicBool::new(false)), Removal::Removed));
         assert!(!base.join("yay").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -650,6 +801,49 @@ mod tests {
         let mut perms = std::fs::metadata(&locked).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
         std::fs::set_permissions(&locked, perms).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_a_tree_delete_and_is_not_an_error() {
+        let root = scratch("cancel");
+        let big = root.join("big");
+        for i in 0..50 {
+            let d = big.join(format!("d{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f"), b"x").unwrap();
+        }
+        let later = root.join("later");
+        std::fs::create_dir_all(&later).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let out = target(CleanupAction::DeletePaths(vec![big.clone(), later.clone()]))
+            .execute_cancellable(false, &cancel);
+        assert!(out.cancelled);
+        assert!(out.ok(), "cancel must not count as failure: {:?}", out.errors);
+        assert!(big.exists() && later.exists(), "nothing touched once cancelled");
+
+        // Cancelled mid-tree: remove_tree bails out on the flag, leaving the rest.
+        assert!(remove_tree(&big, &AtomicBool::new(true)).is_err());
+        assert!(big.exists());
+        remove_tree(&big, &AtomicBool::new(false)).unwrap();
+        assert!(!big.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_tree_unlinks_symlinks_without_following() {
+        let root = scratch("symlink");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        let doomed = root.join("doomed");
+        std::fs::create_dir_all(&doomed).unwrap();
+        std::os::unix::fs::symlink(&outside, doomed.join("link")).unwrap();
+
+        remove_tree(&doomed, &AtomicBool::new(false)).unwrap();
+        assert!(!doomed.exists());
+        assert!(outside.join("keep").exists(), "symlink target must survive");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
