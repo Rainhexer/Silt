@@ -179,8 +179,18 @@ struct Found {
 }
 
 fn project_artifacts(home: &Path) -> Vec<CleanupTarget> {
+    // Cloud/network mounts (rclone, sshfs, NFS, …) under ~ are never walked:
+    // every readdir/stat there is a network round-trip, and deleting a
+    // node_modules or venv through e.g. an rclone WebDAV mount is one HTTP
+    // request per file — tens of thousands of them, which looks like a hang.
+    // It would also delete the folder for every device synced to that cloud.
+    let remote: Vec<PathBuf> = crate::scanner::mounts::list_mounts()
+        .into_iter()
+        .filter(|m| m.is_remote())
+        .map(|m| m.mount_point)
+        .collect();
     let mut found = Vec::new();
-    walk_projects(home, home, 0, &mut found);
+    walk_projects(home, home, 0, &remote, &mut found);
     // Stalest first: those are the ones a user is least likely to need.
     found.sort_by_key(|f| std::cmp::Reverse(f.age_days));
     found.truncate(MAX_PROJECT_TARGETS);
@@ -210,9 +220,10 @@ fn project_artifacts(home: &Path) -> Vec<CleanupTarget> {
 }
 
 /// Bounded search for project artifacts under the home directory. Skips
-/// hidden folders, `Library`, and anything inside an artifact itself.
-fn walk_projects(home: &Path, dir: &Path, depth: usize, out: &mut Vec<Found>) {
-    if depth > PROJECT_DEPTH {
+/// hidden folders, `Library`, remote mounts, and anything inside an artifact
+/// itself.
+fn walk_projects(home: &Path, dir: &Path, depth: usize, skip: &[PathBuf], out: &mut Vec<Found>) {
+    if depth > PROJECT_DEPTH || skip.iter().any(|s| s == dir) {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -237,11 +248,11 @@ fn walk_projects(home: &Path, dir: &Path, depth: usize, out: &mut Vec<Found>) {
             }
             continue; // never descend into an artifact
         }
-        let skip = name.starts_with('.')
+        let hidden = name.starts_with('.')
             || (depth == 0 && matches!(name.as_ref(), "Library" | "Applications" | "Movies" | "Music" | "Pictures"))
             || name.ends_with(".app");
-        if !skip {
-            walk_projects(home, &path, depth + 1, out);
+        if !hidden {
+            walk_projects(home, &path, depth + 1, skip, out);
         }
     }
 }
@@ -281,9 +292,29 @@ mod tests {
         std::fs::create_dir_all(root.join("work/loose/target")).unwrap();
 
         let mut out = Vec::new();
-        walk_projects(Path::new("/nonexistent-home"), &root, 0, &mut out);
+        walk_projects(Path::new("/nonexistent-home"), &root, 0, &[], &mut out);
         assert_eq!(out.len(), 1, "nested node_modules and marker-less target ignored");
         assert!(out[0].path.ends_with("app/node_modules"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remote_mounts_are_not_walked() {
+        let root = std::env::temp_dir().join(format!("silt-dev-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cloud = root.join("Nextcloud");
+        let proj = cloud.join("proj");
+        std::fs::create_dir_all(proj.join(".venv")).unwrap();
+        std::fs::write(proj.join(".venv/pyvenv.cfg"), "").unwrap();
+        std::fs::write(proj.join("requirements.txt"), "").unwrap();
+
+        let mut out = Vec::new();
+        walk_projects(Path::new("/nonexistent-home"), &root, 0, &[], &mut out);
+        assert_eq!(out.len(), 1, "found when the folder is local");
+
+        let mut out = Vec::new();
+        walk_projects(Path::new("/nonexistent-home"), &root, 0, &[cloud], &mut out);
+        assert!(out.is_empty(), "skipped when it is a remote mount: {:?}", out.len());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
