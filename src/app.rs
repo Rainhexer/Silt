@@ -1021,6 +1021,8 @@ impl App {
                 }
                 return;
             }
+            // Grant sudo so root-only snapshot lists can load — any time.
+            KeyCode::Char('u') => { self.request_snap_auth(); return; }
             KeyCode::Char('t') => { self.cycle_theme(1); return; }
             KeyCode::Char('T') => { self.cycle_theme(-1); return; }
             // Global clean: one confirm dialog for everything marked in
@@ -1406,7 +1408,7 @@ impl App {
 
     /// (Re)list snapshot set `i` in the background, then measure what each
     /// snapshot frees. Listing uses `sudo -n`, so it never blocks on a
-    /// password; `NeedsAuth` sends the user to the picker's `u` key.
+    /// password; `NeedsAuth` waits for the global `u` key.
     fn load_snapshots(&mut self, i: usize) {
         let st = &mut self.snaps[i];
         st.gen += 1;
@@ -1499,11 +1501,10 @@ impl App {
             _ => {
                 let mut t = snapshots::placeholder(&st.source);
                 if ready {
-                    t.label = format!(
-                        "{} snapshots — {} restore points, pick an age",
-                        st.source.title(),
-                        st.listing.deletable().count()
-                    );
+                    // Unchosen: show (and sort by) everything the set holds.
+                    let all = st.listing.estimate(i64::MAX);
+                    t.label = format!("{} snapshots — {} restore points", st.source.title(), all.count);
+                    t.size_bytes = Some(all.bytes);
                 }
                 t
             }
@@ -1534,6 +1535,22 @@ impl App {
         let default_row = PRESET_DAYS.iter().position(|&d| d == 7).unwrap_or(0);
         self.snap_picker =
             Some(SnapPicker { target_id: id.to_string(), cursor: default_row, custom: String::new() });
+    }
+
+    /// True while some snapshot set can't be listed without sudo.
+    pub fn snaps_need_auth(&self) -> bool {
+        self.snaps.iter().any(|s| s.phase == SnapPhase::NeedsAuth)
+    }
+
+    /// `u`: leave the TUI so sudo can ask for a password, then re-list.
+    fn request_snap_auth(&mut self) {
+        if self.cleanup_running {
+            self.set_status(StatusKind::Busy, "Cleanup in progress — try again when it finishes.");
+        } else if self.snaps_need_auth() {
+            self.pending_snap_auth = true;
+        } else {
+            self.set_status(StatusKind::Info, "Nothing is waiting on sudo right now.");
+        }
     }
 
     /// The cutoff the picker's current row stands for, if it's valid.
@@ -1568,12 +1585,7 @@ impl App {
             KeyCode::Backspace if on_custom => {
                 p.custom.pop();
             }
-            KeyCode::Char('u') => {
-                let id = p.target_id.clone();
-                if self.snap_state(&id).map(|s| &s.phase) == Some(&SnapPhase::NeedsAuth) {
-                    self.pending_snap_auth = true;
-                }
-            }
+            KeyCode::Char('u') => self.request_snap_auth(),
             KeyCode::Char('r') => {
                 let id = p.target_id.clone();
                 if let Some(i) = self.snaps.iter().position(|s| s.source.target_id() == id) {

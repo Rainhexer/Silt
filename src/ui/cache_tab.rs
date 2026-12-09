@@ -179,24 +179,26 @@ fn snapshot_size_cell(app: &App, st: &SnapState) -> String {
         (SnapPhase::Loading, _) => format!("{} listing", spinner(app)),
         (SnapPhase::NeedsAuth, _) => "needs sudo".into(),
         (SnapPhase::Failed(_), _) => "error".into(),
-        (SnapPhase::Ready, None) => "pick age".into(),
-        (SnapPhase::Ready, Some(c)) => {
-            // Fit the 10-wide size column: `≥ 3.07 GiB`, `≥953.67MiB`.
-            let s = st.listing.estimate(c.ts).display();
-            if s.chars().count() <= 10 {
-                return s;
-            }
-            let tight = s.replacen("≥ ", "≥", 1);
-            if tight.chars().count() <= 10 { tight } else { tight.replace(' ', "") }
-        }
+        // No age chosen yet: everything the set holds.
+        (SnapPhase::Ready, None) => fit10(st.listing.estimate(i64::MAX).display()),
+        (SnapPhase::Ready, Some(c)) => fit10(st.listing.estimate(c.ts).display()),
     }
+}
+
+/// Fit the 10-wide size column: `≥ 3.07 GiB`, `≥953.67MiB`.
+fn fit10(s: String) -> String {
+    if s.chars().count() <= 10 {
+        return s;
+    }
+    let tight = s.replacen("≥ ", "≥", 1);
+    if tight.chars().count() <= 10 { tight } else { tight.replace(' ', "") }
 }
 
 fn snapshot_status(app: &App, st: &SnapState) -> String {
     let now = time::now();
     match &st.phase {
         SnapPhase::Loading => format!("{} Listing snapshots…", spinner(app)),
-        SnapPhase::NeedsAuth => "Listing needs root — Space, then u to authenticate.".into(),
+        SnapPhase::NeedsAuth => "Listing needs root — press u to grant sudo.".into(),
         SnapPhase::Failed(e) => format!("Couldn't list snapshots: {e}"),
         SnapPhase::Ready => {
             let snaps: Vec<_> = st.listing.deletable().collect();

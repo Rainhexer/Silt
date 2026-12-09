@@ -390,6 +390,9 @@ fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
         Tab::Log => vec![("j/k", "scroll"), ("g/G", "top/bottom")],
         Tab::SysInfo => vec![],
     };
+    if app.snaps_need_auth() {
+        pairs.push(("u", "grant sudo (snapshots)"));
+    }
     pairs.extend([
         ("⏎", "clean selected"),
         (tab_keys_label(), "switch tab"),
@@ -691,6 +694,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         key("Space", "mark / unmark in any list tab"),
         key("⏎", "review & clean everything marked, all tabs"),
         key("x", "cancel a running cleanup (Silt keeps running)"),
+        key("u", "grant sudo so system snapshots can be listed"),
         key("?", "this help"),
         key("q / Ctrl-c", "quit"),
         Line::default(),

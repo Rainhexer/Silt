@@ -264,7 +264,7 @@ pub fn source_for(target_id: &str) -> Option<&'static Source> {
 pub fn placeholder(src: &Source) -> CleanupTarget {
     CleanupTarget {
         id: src.target_id(),
-        label: format!("{} snapshots — pick an age", src.title()),
+        label: format!("{} snapshots", src.title()),
         category: Category::Snapshots,
         risk: RiskTier::Caution,
         paths: Vec::new(),
