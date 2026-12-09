@@ -1,6 +1,6 @@
 [package]
 name = "silt"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Terminal-native storage cleaner for Linux and macOS: cache cleanup, disk visualization, platform-aware suggestions"
 license = "MIT"

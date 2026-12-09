@@ -17,6 +17,7 @@ use crate::platform::SystemProfile;
 use crate::packages::{list_installed, Package, PkgSort};
 use crate::scanner::mounts::{list_mounts, MountInfo};
 use crate::scanner::{rescan, start_scan, tree, DirNode, ScanEntry, ScanEvent, ScanHandle, ScanOptions};
+use crate::snapshots::{self, Cutoff, Listing, RunErr, Source, PRESET_DAYS};
 use crate::targets::{build_registry, Category, CleanupTarget, RiskTier};
 use crate::ui;
 use crate::ui::theme::{self, Theme};
@@ -137,6 +138,44 @@ pub enum CleanupMsg {
     AllDone,
 }
 
+/// Where a snapshot set's listing stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapPhase {
+    Loading,
+    /// Listing needs root and sudo has no cached credentials.
+    NeedsAuth,
+    Failed(String),
+    Ready,
+}
+
+/// One snapshot set (Snapper config, Timeshift, ZFS, LVM) and the age cutoff
+/// the user picked for it.
+pub struct SnapState {
+    pub source: Source,
+    pub phase: SnapPhase,
+    pub listing: Listing,
+    /// Sizes are still being measured in the background.
+    pub measuring: bool,
+    pub cutoff: Option<Cutoff>,
+    /// Bumped per (re)load so results from a superseded load are dropped.
+    gen: u64,
+}
+
+/// The "delete snapshots older than…" chooser.
+pub struct SnapPicker {
+    pub target_id: String,
+    /// Row: an index into `PRESET_DAYS`, or `PRESET_DAYS.len()` for custom.
+    pub cursor: usize,
+    /// Custom row input: a date (`2026-10-01`) or an age (`45d`, `6w`).
+    pub custom: String,
+}
+
+enum SnapMsg {
+    Listed { id: String, gen: u64, result: Result<Listing, RunErr> },
+    Measured { id: String, gen: u64, idx: usize, bytes: u64 },
+    MeasureDone { id: String, gen: u64, exact: bool },
+}
+
 pub struct App {
     pub profile: SystemProfile,
     pub config: Config,
@@ -168,6 +207,15 @@ pub struct App {
     pub target_cursor: usize,
     pub target_sort: TargetSort,
     sizing_rx: Option<Receiver<(String, u64)>>,
+
+    // System snapshots: listing state per snapshot set, and the age picker.
+    pub snaps: Vec<SnapState>,
+    snap_tx: Sender<SnapMsg>,
+    snap_rx: Receiver<SnapMsg>,
+    /// Stops background snapshot measuring on quit.
+    snap_cancel: Arc<AtomicBool>,
+    pub snap_picker: Option<SnapPicker>,
+    pending_snap_auth: bool,
 
     // Plan / confirm / execution. One confirm dialog covers every selection
     // across all tabs (marked directories, targets, packages).
@@ -242,6 +290,18 @@ impl App {
         let targets = build_registry(&profile, &config);
         let theme = Theme::from_name(&config.ui.theme);
         let theme_idx = crate::ui::theme::index_of(&config.ui.theme);
+        let (snap_tx, snap_rx) = std::sync::mpsc::channel();
+        let snaps = snapshots::sources()
+            .iter()
+            .map(|source| SnapState {
+                source: source.clone(),
+                phase: SnapPhase::Loading,
+                listing: Listing::default(),
+                measuring: false,
+                cutoff: None,
+                gen: 0,
+            })
+            .collect();
         let mut app = App {
             profile,
             config,
@@ -263,6 +323,12 @@ impl App {
             target_cursor: 0,
             target_sort: TargetSort::Size,
             sizing_rx: None,
+            snaps,
+            snap_tx,
+            snap_rx,
+            snap_cancel: Arc::new(AtomicBool::new(false)),
+            snap_picker: None,
+            pending_snap_auth: false,
             confirm_pending: false,
             pending_root_auth: false,
             packages: Vec::new(),
@@ -302,6 +368,9 @@ impl App {
             dragging: false,
         };
         app.start_target_sizing();
+        for i in 0..app.snaps.len() {
+            app.load_snapshots(i);
+        }
         let root = app.config.default_root();
         app.begin_scan(root);
         app
@@ -315,6 +384,10 @@ impl App {
             if self.pending_root_auth {
                 self.pending_root_auth = false;
                 self.sudo_gate_and_execute(terminal)?;
+            }
+            if self.pending_snap_auth {
+                self.pending_snap_auth = false;
+                self.snapshot_sudo(terminal)?;
             }
 
             if last_render.elapsed() >= TICK {
@@ -373,6 +446,7 @@ impl App {
                 for handle in &self.scans {
                     handle.cancel();
                 }
+                self.snap_cancel.store(true, Ordering::Relaxed);
                 self.save_log();
                 return Ok(());
             }
@@ -642,6 +716,8 @@ impl App {
             }
         }
 
+        self.drain_snapshots();
+
         // Package inventory results.
         if let Some(rx) = &self.pkg_rx {
             let mut loaded: Option<(Vec<Package>, Vec<String>)> = None;
@@ -707,6 +783,7 @@ impl App {
             for l in lines {
                 self.push_log(l);
             }
+            let mut snaps_done: Vec<String> = Vec::new();
             for (id, ok, reclaimed, new_size) in done_ids {
                 // A target that failed part-way still freed whatever it got
                 // through, so credit the measured bytes either way; only a
@@ -771,6 +848,18 @@ impl App {
                     if reclaimed > 0 {
                         self.session_freed.push((t.category, t.label.clone(), reclaimed));
                     }
+                    if t.category == Category::Snapshots {
+                        snaps_done.push(id.clone());
+                    }
+                }
+            }
+            // The snapshot list changed under the chosen cutoff: start over
+            // from a fresh listing.
+            for id in snaps_done {
+                self.selected.remove(&id);
+                if let Some(i) = self.snaps.iter().position(|s| s.source.target_id() == id) {
+                    self.snaps[i].cutoff = None;
+                    self.load_snapshots(i);
                 }
             }
             if all_done {
@@ -887,6 +976,11 @@ impl App {
 
         if self.show_help {
             self.show_help = false;
+            return;
+        }
+
+        if self.snap_picker.is_some() {
+            self.handle_snap_picker_key(code);
             return;
         }
 
@@ -1233,6 +1327,7 @@ impl App {
             || self.pkg_loading
             || self.app_loading
             || self.sizing_rx.is_some()
+            || self.snaps.iter().any(|s| s.measuring || s.phase == SnapPhase::Loading)
     }
 
     pub fn is_marked(&self, path: &std::path::Path) -> bool {
@@ -1268,7 +1363,9 @@ impl App {
             KeyCode::Char(' ') => {
                 if let Some(t) = self.targets.get(self.target_cursor) {
                     let id = t.id.clone();
-                    if self.selected.contains(&id) {
+                    if t.category == Category::Snapshots {
+                        self.toggle_snapshot_target(&id);
+                    } else if self.selected.contains(&id) {
                         self.selected.remove(&id);
                     } else {
                         self.selected.insert(id);
@@ -1290,10 +1387,268 @@ impl App {
             }
             KeyCode::Char('A') => {
                 self.selected.clear();
+                for i in 0..self.snaps.len() {
+                    if self.snaps[i].cutoff.take().is_some() {
+                        self.sync_snapshot_target(i);
+                    }
+                }
                 self.set_status(StatusKind::Info, "Target selection cleared.");
             }
             _ => {}
         }
+    }
+
+    // ---- system snapshots ----
+
+    pub fn snap_state(&self, target_id: &str) -> Option<&SnapState> {
+        self.snaps.iter().find(|s| s.source.target_id() == target_id)
+    }
+
+    /// (Re)list snapshot set `i` in the background, then measure what each
+    /// snapshot frees. Listing uses `sudo -n`, so it never blocks on a
+    /// password; `NeedsAuth` sends the user to the picker's `u` key.
+    fn load_snapshots(&mut self, i: usize) {
+        let st = &mut self.snaps[i];
+        st.gen += 1;
+        st.phase = SnapPhase::Loading;
+        st.measuring = false;
+        let (gen, source, tx, cancel) =
+            (st.gen, st.source.clone(), self.snap_tx.clone(), self.snap_cancel.clone());
+        self.sync_snapshot_target(i);
+        let id = source.target_id();
+        let _ = std::thread::Builder::new().name("silt-snapshots".into()).spawn(move || {
+            let result = source.list();
+            let listing = result.as_ref().ok().cloned();
+            if tx.send(SnapMsg::Listed { id: id.clone(), gen, result }).is_err() {
+                return;
+            }
+            let Some(listing) = listing else { return };
+            let exact = source.measure(&listing, &cancel, &mut |idx, bytes| {
+                let _ = tx.send(SnapMsg::Measured { id: id.clone(), gen, idx, bytes });
+            });
+            let _ = tx.send(SnapMsg::MeasureDone { id, gen, exact });
+        });
+    }
+
+    fn drain_snapshots(&mut self) {
+        let mut touched: Vec<usize> = Vec::new();
+        while let Ok(msg) = self.snap_rx.try_recv() {
+            let (id, gen) = match &msg {
+                SnapMsg::Listed { id, gen, .. }
+                | SnapMsg::Measured { id, gen, .. }
+                | SnapMsg::MeasureDone { id, gen, .. } => (id.clone(), *gen),
+            };
+            let Some(i) = self.snaps.iter().position(|s| s.source.target_id() == id) else {
+                continue;
+            };
+            if self.snaps[i].gen != gen {
+                continue;
+            }
+            let st = &mut self.snaps[i];
+            match msg {
+                SnapMsg::Listed { result, .. } => match result {
+                    Ok(listing) => {
+                        st.phase = SnapPhase::Ready;
+                        st.measuring = true;
+                        st.listing = listing;
+                    }
+                    Err(RunErr::NeedsAuth) => st.phase = SnapPhase::NeedsAuth,
+                    Err(RunErr::Failed(e)) => {
+                        let line = format!("snapshots: {}: {e}", st.source.title());
+                        st.phase = SnapPhase::Failed(e);
+                        self.push_log(line);
+                    }
+                },
+                SnapMsg::Measured { idx, bytes, .. } => {
+                    if let Some(s) = st.listing.snaps.get_mut(idx) {
+                        s.freed = Some(bytes);
+                    }
+                }
+                SnapMsg::MeasureDone { exact, .. } => {
+                    st.measuring = false;
+                    st.listing.exact |= exact;
+                }
+            }
+            if !touched.contains(&i) {
+                touched.push(i);
+            }
+        }
+        for i in touched {
+            self.sync_snapshot_target(i);
+        }
+    }
+
+    /// Make set `i`'s registry entry match its state: hidden once listed
+    /// with nothing deletable, a placeholder until a cutoff is chosen, and
+    /// exactly the chosen snapshots after.
+    fn sync_snapshot_target(&mut self, i: usize) {
+        let st = &self.snaps[i];
+        let id = st.source.target_id();
+        let pos = self.targets.iter().position(|t| t.id == id);
+        let ready = st.phase == SnapPhase::Ready;
+        if ready && st.listing.deletable().next().is_none() {
+            if let Some(p) = pos {
+                self.targets.remove(p);
+                self.target_cursor = self.target_cursor.min(self.targets.len().saturating_sub(1));
+            }
+            self.selected.remove(&id);
+            return;
+        }
+        let target = match &st.cutoff {
+            Some(c) if ready => snapshots::chosen_target(&st.source, &st.listing, c),
+            _ => {
+                let mut t = snapshots::placeholder(&st.source);
+                if ready {
+                    t.label = format!(
+                        "{} snapshots — {} restore points, pick an age",
+                        st.source.title(),
+                        st.listing.deletable().count()
+                    );
+                }
+                t
+            }
+        };
+        match pos {
+            Some(p) => self.targets[p] = target,
+            None => {
+                self.targets.push(target);
+                self.sort_targets();
+            }
+        }
+    }
+
+    /// Space on a snapshot target: unmark it, or open the age picker.
+    fn toggle_snapshot_target(&mut self, id: &str) {
+        if self.selected.remove(id) {
+            if let Some(i) = self.snaps.iter().position(|s| s.source.target_id() == id) {
+                self.snaps[i].cutoff = None;
+                self.sync_snapshot_target(i);
+            }
+            self.set_status(StatusKind::Info, "Snapshot selection cleared.");
+            return;
+        }
+        let Some(i) = self.snaps.iter().position(|s| s.source.target_id() == id) else { return };
+        if matches!(self.snaps[i].phase, SnapPhase::Failed(_)) {
+            self.load_snapshots(i);
+        }
+        let default_row = PRESET_DAYS.iter().position(|&d| d == 7).unwrap_or(0);
+        self.snap_picker =
+            Some(SnapPicker { target_id: id.to_string(), cursor: default_row, custom: String::new() });
+    }
+
+    /// The cutoff the picker's current row stands for, if it's valid.
+    pub fn picker_cutoff(&self, row: usize) -> Option<Cutoff> {
+        let p = self.snap_picker.as_ref()?;
+        let now = snapshots::time::now();
+        match PRESET_DAYS.get(row) {
+            Some(&d) => Some(Cutoff::days(d, now)),
+            None => Cutoff::parse(&p.custom, now),
+        }
+    }
+
+    fn handle_snap_picker_key(&mut self, code: KeyCode) {
+        let Some(p) = self.snap_picker.as_mut() else { return };
+        let rows = PRESET_DAYS.len() + 1;
+        let on_custom = p.cursor == rows - 1;
+        match code {
+            KeyCode::Esc => {
+                self.snap_picker = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => p.cursor = p.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                p.cursor = (p.cursor + 1).min(rows - 1)
+            }
+            KeyCode::Char(c)
+                if on_custom
+                    && (c.is_ascii_digit() || "-dwmyDWMY".contains(c))
+                    && p.custom.len() < 10 =>
+            {
+                p.custom.push(c)
+            }
+            KeyCode::Backspace if on_custom => {
+                p.custom.pop();
+            }
+            KeyCode::Char('u') => {
+                let id = p.target_id.clone();
+                if self.snap_state(&id).map(|s| &s.phase) == Some(&SnapPhase::NeedsAuth) {
+                    self.pending_snap_auth = true;
+                }
+            }
+            KeyCode::Char('r') => {
+                let id = p.target_id.clone();
+                if let Some(i) = self.snaps.iter().position(|s| s.source.target_id() == id) {
+                    self.load_snapshots(i);
+                }
+            }
+            // Space marks, as everywhere else; Enter does the same here.
+            KeyCode::Char(' ') | KeyCode::Enter => self.choose_snapshot_cutoff(),
+            _ => {}
+        }
+    }
+
+    fn choose_snapshot_cutoff(&mut self) {
+        let Some(p) = &self.snap_picker else { return };
+        let id = p.target_id.clone();
+        let Some(i) = self.snaps.iter().position(|s| s.source.target_id() == id) else { return };
+        let phase = self.snaps[i].phase.clone();
+        if phase != SnapPhase::Ready {
+            let msg = match phase {
+                SnapPhase::NeedsAuth => "Listing snapshots needs sudo — press u to authenticate.",
+                SnapPhase::Loading => "Still listing snapshots…",
+                _ => "Couldn't list snapshots — press r to retry (details in the Log tab).",
+            };
+            self.set_status(StatusKind::Warn, msg);
+            return;
+        }
+        let Some(cutoff) = self.picker_cutoff(p.cursor) else {
+            self.set_status(
+                StatusKind::Warn,
+                "Type a past date (2026-10-01) or an age (45d, 6w, 3m, 1y).",
+            );
+            return;
+        };
+        let est = self.snaps[i].listing.estimate(cutoff.ts);
+        if est.count == 0 {
+            self.set_status(StatusKind::Warn, format!("No snapshots {}.", cutoff.label));
+            return;
+        }
+        let msg = format!(
+            "Marked {} snapshot(s) {} (frees {}). ⏎ to review.",
+            est.count,
+            cutoff.label,
+            est.display()
+        );
+        self.snaps[i].cutoff = Some(cutoff);
+        self.sync_snapshot_target(i);
+        self.selected.insert(id);
+        self.snap_picker = None;
+        self.set_status(StatusKind::Info, msg);
+    }
+
+    /// Leave the TUI so sudo can ask for a password, then re-list every
+    /// snapshot set that was waiting on it.
+    fn snapshot_sudo(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        crate::restore_terminal();
+        println!("Silt needs sudo to list your system snapshots (the tools only show them to root).");
+        println!("(your password goes directly to sudo; Silt never sees it)\n");
+        let ok = std::process::Command::new("sudo")
+            .arg("-v")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        *terminal = crate::init_terminal();
+        terminal.clear()?;
+        if !ok {
+            self.set_status(StatusKind::Error, "sudo authentication failed — snapshots stay unlisted.");
+            return Ok(());
+        }
+        for i in 0..self.snaps.len() {
+            if self.snaps[i].phase == SnapPhase::NeedsAuth {
+                self.load_snapshots(i);
+            }
+        }
+        self.set_status(StatusKind::Busy, "Listing snapshots…");
+        Ok(())
     }
 
     fn handle_log_key(&mut self, code: KeyCode) {

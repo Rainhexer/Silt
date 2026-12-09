@@ -59,6 +59,9 @@ pub enum Category {
     Packages,
     /// Apps deep-uninstalled from the Apps tab (bundle + leftovers).
     Apps,
+    /// Filesystem snapshots / system restore points (Snapper, Timeshift,
+    /// ZFS, LVM).
+    Snapshots,
 }
 
 impl fmt::Display for Category {
@@ -74,6 +77,7 @@ impl fmt::Display for Category {
             Category::Marked => "Marked folders",
             Category::Packages => "Packages",
             Category::Apps => "Apps",
+            Category::Snapshots => "Snapshots",
         };
         f.write_str(s)
     }
@@ -95,6 +99,18 @@ pub enum CleanupAction {
         args: Vec<String>,
         needs_root: bool,
     },
+    /// Run several external commands in order. Every command is attempted
+    /// even if an earlier one failed. Empty = nothing chosen yet (snapshot
+    /// targets before an age cutoff is picked).
+    RunCommands(Vec<CommandSpec>),
+}
+
+/// One external command of a [`CleanupAction::RunCommands`].
+#[derive(Debug, Clone)]
+pub struct CommandSpec {
+    pub cmd: String,
+    pub args: Vec<String>,
+    pub needs_root: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +160,12 @@ impl CleanupTarget {
                 let prefix = if *needs_root && !is_root() { "sudo " } else { "" };
                 lines.push(format!("  {prefix}{cmd} {}", args.join(" ")));
             }
+            CleanupAction::RunCommands(cmds) => {
+                for c in cmds {
+                    let prefix = if c.needs_root && !is_root() { "sudo " } else { "" };
+                    lines.push(format!("  {prefix}{} {}", c.cmd, c.args.join(" ")));
+                }
+            }
         }
         lines
     }
@@ -158,6 +180,7 @@ impl CleanupTarget {
         }
         match &self.action {
             CleanupAction::RunCommand { needs_root, .. } => *needs_root,
+            CleanupAction::RunCommands(cmds) => cmds.iter().any(|c| c.needs_root),
             CleanupAction::DeletePaths(paths) => paths.iter().any(|p| path_needs_root(p)),
             // Emptying a directory unlinks its children, so a user-owned
             // directory (e.g. ~/.Trash) can still hold root-owned entries
@@ -229,43 +252,60 @@ impl CleanupTarget {
                 }
             }
             CleanupAction::RunCommand { cmd, args, needs_root } => {
-                let (program, full_args) = if *needs_root && !is_root() {
-                    let mut a = if interactive_sudo {
-                        vec![cmd.clone()]
-                    } else {
-                        vec!["-n".to_string(), cmd.clone()]
-                    };
-                    a.extend(args.iter().cloned());
-                    ("sudo".to_string(), a)
-                } else {
-                    (cmd.clone(), args.clone())
-                };
-                out.log.push(format!("$ {program} {}", full_args.join(" ")));
-                match std::process::Command::new(&program).args(&full_args).output() {
-                    Ok(output) => {
-                        for line in String::from_utf8_lossy(&output.stdout).lines() {
-                            out.log.push(line.to_string());
-                        }
-                        for line in String::from_utf8_lossy(&output.stderr).lines() {
-                            out.log.push(format!("! {line}"));
-                        }
-                        if !output.status.success() {
-                            out.errors.push(describe_command_failure(
-                                &program,
-                                &output,
-                                interactive_sudo,
-                            ));
-                        }
+                run_command(cmd, args, *needs_root, interactive_sudo, &mut out);
+            }
+            CleanupAction::RunCommands(cmds) => {
+                for c in cmds {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
                     }
-                    Err(e) => {
-                        out.errors.push(format!("running {program}: {e}"));
-                        out.log.push(format!("! running {program}: {e}"));
-                    }
+                    run_command(&c.cmd, &c.args, c.needs_root, interactive_sudo, &mut out);
                 }
             }
         }
         out.cancelled = cancel.load(Ordering::Relaxed);
         out
+    }
+}
+
+/// Run one external command, sudo-prefixed when it needs root, appending its
+/// command line, output and any failure to `out`.
+fn run_command(
+    cmd: &str,
+    args: &[String],
+    needs_root: bool,
+    interactive_sudo: bool,
+    out: &mut ExecOutcome,
+) {
+    let (program, full_args) = if needs_root && !is_root() {
+        let mut a = if interactive_sudo {
+            vec![cmd.to_string()]
+        } else {
+            vec!["-n".to_string(), cmd.to_string()]
+        };
+        a.extend(args.iter().cloned());
+        ("sudo".to_string(), a)
+    } else {
+        (cmd.to_string(), args.to_vec())
+    };
+    out.log.push(format!("$ {program} {}", full_args.join(" ")));
+    match std::process::Command::new(&program).args(&full_args).output() {
+        Ok(output) => {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                out.log.push(line.to_string());
+            }
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                out.log.push(format!("! {line}"));
+            }
+            if !output.status.success() {
+                out.errors
+                    .push(describe_command_failure(&program, &output, interactive_sudo));
+            }
+        }
+        Err(e) => {
+            out.errors.push(format!("running {program}: {e}"));
+            out.log.push(format!("! running {program}: {e}"));
+        }
     }
 }
 
@@ -311,7 +351,7 @@ fn describe_command_failure(
 
 /// True when sudo's own stderr says it couldn't authenticate, as opposed to
 /// the command under it failing.
-fn is_sudo_auth_failure(stderr: &str) -> bool {
+pub(crate) fn is_sudo_auth_failure(stderr: &str) -> bool {
     const MARKERS: &[&str] = &[
         "a password is required",
         "a terminal is required",
@@ -704,6 +744,7 @@ pub fn build_registry(profile: &SystemProfile, config: &Config) -> Vec<CleanupTa
     targets.extend(user_cache::detect());
     targets.extend(dev_tools::detect());
     targets.extend(containers::detect(profile));
+    targets.extend(crate::snapshots::placeholder_targets());
     targets
 }
 

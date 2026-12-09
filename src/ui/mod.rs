@@ -7,6 +7,7 @@ pub mod farewell;
 mod log_tab;
 mod overview;
 mod packages_tab;
+mod snapshot_picker;
 mod sysinfo_tab;
 pub mod theme;
 
@@ -122,6 +123,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if app.confirm_pending {
         render_confirm_overlay(frame, app);
+    }
+    if app.snap_picker.is_some() {
+        snapshot_picker::render(frame, app);
     }
     if app.show_help {
         render_help_overlay(frame, app);
@@ -322,6 +326,14 @@ fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
     }
     if app.show_help {
         return vec![("any key", "close help")];
+    }
+    if app.snap_picker.is_some() {
+        return vec![
+            ("j/k", "pick an age"),
+            ("type", "custom date / age"),
+            ("Space", "mark those snapshots"),
+            ("Esc", "cancel"),
+        ];
     }
     if app.tab == Tab::Packages && app.pkg_filter_input {
         return vec![("type", "filter"), ("⌫", "delete char"), ("⏎", "keep filter"), ("Esc", "clear")];
@@ -693,6 +705,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         section("Targets"),
         key("j k / ↑↓", "move"),
         key("a / A", "mark all Safe / unmark all targets"),
+        key("Space", "on Snapshots: choose an \"older than\" age or date"),
         key("s", "cycle sort (size / caution level)"),
         Line::default(),
         section("Packages"),

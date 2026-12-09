@@ -62,6 +62,18 @@ use the name. The detail panel shows every path before you confirm. Running apps
 are asked to quit first. Apple apps are protected. Leftovers are only removed
 once the bundle itself is gone.
 
+**System snapshots (Linux).** Restore points made by **Snapper** (one target
+per config), **Timeshift**, **ZFS** and **LVM** show up as Caution targets.
+`Space` on one opens an "older than" picker — 1, 3, 7, 14, 30 or 90 days, or a
+custom date (`2026-10-01`) or age (`45d`, `6w`, `3m`) — and every choice shows
+how many snapshots it covers and how much space it frees. Exact where the tool
+allows (ZFS dry runs, Timeshift rsync hard-link accounting, LVM classic
+snapshots); a `≥` lower bound for btrfs exclusive usage. Snapshots a tool still
+needs (Snapper's booted/default snapshot, held or cloned ZFS snapshots, an LVM
+snapshot mid-merge) are never deleted. Listing needs root: if sudo has no
+cached credentials, press `u` in the picker. Headless:
+`silt --target=snapshots-snapper-root --older-than=14d`.
+
 Mark items with `Space` in Directories, Targets, Packages and Apps. Selections
 persist across tabs and are summarized in a box at the bottom. `Enter` (from
 any tab) opens one confirmation covering everything selected.

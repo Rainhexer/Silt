@@ -6,7 +6,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{App, SnapPhase, SnapState};
+use crate::snapshots::time;
 
 use super::{human, risk_badge, risk_color, spinner, titled_block};
 
@@ -76,13 +77,18 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
             let checkbox = if checked { "[■]" } else { "[ ]" };
             // Command-only targets (no paths) are never sized in the
             // background, so don't pretend they're about to be.
-            let size = tg.size_bytes.map(human).unwrap_or_else(|| {
+            let snap = app.snap_state(&tg.id);
+            let size = if let Some(st) = snap {
+                snapshot_size_cell(app, st)
+            } else {
+                tg.size_bytes.map(human).unwrap_or_else(|| {
                 if tg.paths.is_empty() {
                     "size unknown".to_string()
                 } else {
                     format!("{} sizing", spinner(app))
                 }
-            });
+            })
+            };
 
             let label_style = if cursor_here {
                 Style::default()
@@ -146,6 +152,12 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(t.faint),
         )));
     }
+    if let Some(st) = app.snap_state(&tg.id) {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", snapshot_status(app, st)),
+            Style::default().fg(t.accent),
+        )));
+    }
     if tg.needs_sudo() {
         lines.push(Line::from(Span::styled(
             "  Runs via sudo — you'll be asked for your password outside the TUI.",
@@ -158,4 +170,49 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
             .block(titled_block(t, "What this does")),
         area,
     );
+}
+
+/// Size column for a snapshot target: its listing state until an age is
+/// picked, then what that age frees.
+fn snapshot_size_cell(app: &App, st: &SnapState) -> String {
+    match (&st.phase, &st.cutoff) {
+        (SnapPhase::Loading, _) => format!("{} listing", spinner(app)),
+        (SnapPhase::NeedsAuth, _) => "needs sudo".into(),
+        (SnapPhase::Failed(_), _) => "error".into(),
+        (SnapPhase::Ready, None) => "pick age".into(),
+        (SnapPhase::Ready, Some(c)) => {
+            // Fit the 10-wide size column: `≥ 3.07 GiB`, `≥953.67MiB`.
+            let s = st.listing.estimate(c.ts).display();
+            if s.chars().count() <= 10 {
+                return s;
+            }
+            let tight = s.replacen("≥ ", "≥", 1);
+            if tight.chars().count() <= 10 { tight } else { tight.replace(' ', "") }
+        }
+    }
+}
+
+fn snapshot_status(app: &App, st: &SnapState) -> String {
+    let now = time::now();
+    match &st.phase {
+        SnapPhase::Loading => format!("{} Listing snapshots…", spinner(app)),
+        SnapPhase::NeedsAuth => "Listing needs root — Space, then u to authenticate.".into(),
+        SnapPhase::Failed(e) => format!("Couldn't list snapshots: {e}"),
+        SnapPhase::Ready => {
+            let snaps: Vec<_> = st.listing.deletable().collect();
+            let mut s = format!("{} restore point(s)", snaps.len());
+            if let Some(first) = snaps.first() {
+                s.push_str(&format!(
+                    ", oldest {} ({} ago)",
+                    time::fmt_date(first.created),
+                    time::age(first.created, now)
+                ));
+            }
+            match &st.cutoff {
+                None => s.push_str(" · Space: pick an age"),
+                Some(_) => s.push_str(" · Space: unmark"),
+            }
+            s
+        }
+    }
 }

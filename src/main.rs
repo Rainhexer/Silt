@@ -7,6 +7,7 @@ mod packages;
 mod platform;
 mod scanner;
 mod selection;
+mod snapshots;
 mod targets;
 mod ui;
 
@@ -47,6 +48,11 @@ struct Cli {
     /// Also allow Moderate-tier targets in headless mode.
     #[arg(long)]
     include_moderate: bool,
+
+    /// For snapshot targets: delete snapshots older than this age (7d, 2w,
+    /// 3m, 1y) or created before this date (2026-10-01).
+    #[arg(long, value_name = "AGE|DATE")]
+    older_than: Option<String>,
 
     /// List detected cleanup targets and exit.
     #[arg(long)]
@@ -238,9 +244,35 @@ fn headless_clean(profile: &SystemProfile, config: &Config, cli: &Cli) -> Result
         t.ensure_sized();
     }
 
+    // Snapshot targets delete nothing until an age is chosen: resolve them
+    // against --older-than now.
+    let cutoff = match &cli.older_than {
+        Some(s) => Some(snapshots::Cutoff::parse(s, snapshots::time::now()).ok_or_else(|| {
+            anyhow::anyhow!("--older-than '{s}': expected an age like 7d, 2w, 3m, 1y or a past date like 2026-10-01")
+        })?),
+        None => None,
+    };
+    let mut resolved: Vec<targets::CleanupTarget> = Vec::new();
+    for id in &cli.targets {
+        if snapshots::source_for(id).is_none() {
+            continue;
+        }
+        let Some(cutoff) = &cutoff else {
+            bail!("'{id}' is a snapshot target: say which to delete with --older-than (e.g. 14d or 2026-10-01)");
+        };
+        match snapshots::resolve_headless(id, cutoff)? {
+            Some(t) => resolved.push(t),
+            None => println!("{id}: no snapshots {} — nothing to do.", cutoff.label),
+        }
+    }
+
     let chosen: Vec<&targets::CleanupTarget> = if !cli.targets.is_empty() {
         let mut chosen = Vec::new();
         for id in &cli.targets {
+            if snapshots::source_for(id).is_some() {
+                chosen.extend(resolved.iter().filter(|t| &t.id == id));
+                continue;
+            }
             match registry.iter().find(|t| &t.id == id) {
                 Some(t) => chosen.push(t),
                 None => bail!(
