@@ -236,7 +236,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         )));
     } else if p.needs_root() {
         lines.push(Line::from(Span::styled(
-            "  Runs via sudo — you'll be asked for your password outside the TUI.",
+            format!("  {}", crate::platform::ADMIN_NOTE),
             Style::default().fg(t.muted),
         )));
     }
@@ -250,7 +250,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
 pub fn preview_line<'a>(p: &Package, t: &crate::ui::theme::Theme) -> Line<'a> {
     match p.uninstall_command() {
         Some((cmd, args, root)) => {
-            let prefix = if root && !crate::targets::is_root() { "sudo " } else { "" };
+            let prefix = if root && !crate::targets::is_root() { crate::platform::ADMIN_PREFIX } else { "" };
             Line::from(Span::styled(
                 format!("  $ {prefix}{cmd} {}", args.join(" ")),
                 Style::default().fg(t.muted),

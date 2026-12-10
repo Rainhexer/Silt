@@ -4,6 +4,11 @@
 #
 #   curl -fsSL https://github.com/Rainhexer/Silt/releases/latest/download/install.sh | sh
 #
+# On Windows it runs from Git Bash, MSYS2 or Cygwin. Without a POSIX shell,
+# use the PowerShell installer instead:
+#
+#   irm https://github.com/Rainhexer/Silt/releases/latest/download/install.ps1 | iex
+#
 # Each platform gets only its own binary (built with only that platform's
 # backend), so nothing for other systems is ever downloaded.
 #
@@ -20,9 +25,16 @@ die() {
     exit 1
 }
 
+EXE=""
+WINDOWS=""
 case "$(uname -s)" in
     Linux)  OS_TRIPLE="unknown-linux-musl" ;;
     Darwin) OS_TRIPLE="apple-darwin" ;;
+    MINGW* | MSYS* | CYGWIN*)
+        OS_TRIPLE="pc-windows-msvc"
+        EXE=".exe"
+        WINDOWS=1
+        ;;
     *)      die "unsupported OS: $(uname -s)" ;;
 esac
 
@@ -36,7 +48,9 @@ TARGET="$ARCH-$OS_TRIPLE"
 URL="https://github.com/$REPO/releases/latest/download/$BIN-$TARGET.tar.gz"
 
 # Prefer /usr/local/bin when it exists and is writable, otherwise ~/.local/bin.
-if [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+# On Windows always the per-user folder: /usr/local/bin there lives inside
+# the Git/MSYS2 install and isn't on the Windows PATH.
+if [ -z "$WINDOWS" ] && [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
     INSTALL_DIR="/usr/local/bin"
 else
     INSTALL_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
@@ -57,11 +71,11 @@ fi
 
 tar -xzf "$TMPDIR_DL/$BIN.tar.gz" -C "$TMPDIR_DL"
 # cp + chmod rather than `install`: identical behaviour on GNU and BSD.
-cp "$TMPDIR_DL/$BIN" "$INSTALL_DIR/$BIN.tmp"
-chmod 755 "$INSTALL_DIR/$BIN.tmp"
-mv -f "$INSTALL_DIR/$BIN.tmp" "$INSTALL_DIR/$BIN"
+cp "$TMPDIR_DL/$BIN$EXE" "$INSTALL_DIR/$BIN$EXE.tmp"
+chmod 755 "$INSTALL_DIR/$BIN$EXE.tmp"
+mv -f "$INSTALL_DIR/$BIN$EXE.tmp" "$INSTALL_DIR/$BIN$EXE"
 
-echo "installed $BIN to $INSTALL_DIR/$BIN"
+echo "installed $BIN to $INSTALL_DIR/$BIN$EXE"
 
 case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
@@ -71,5 +85,16 @@ case ":$PATH:" in
         echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
         ;;
 esac
+if [ -n "$WINDOWS" ]; then
+    # Shells other than this one (PowerShell, cmd, Windows Terminal) read
+    # the Windows user PATH, not the shell profile.
+    WIN_DIR="$INSTALL_DIR"
+    if command -v cygpath >/dev/null 2>&1; then
+        WIN_DIR="$(cygpath -w "$INSTALL_DIR")"
+    fi
+    echo
+    echo "to run silt from PowerShell or cmd, add it to your Windows PATH (once, in PowerShell):"
+    echo "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';$WIN_DIR', 'User')"
+fi
 
-"$INSTALL_DIR/$BIN" --version
+"$INSTALL_DIR/$BIN$EXE" --version

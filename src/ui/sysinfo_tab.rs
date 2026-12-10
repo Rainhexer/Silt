@@ -56,9 +56,9 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         row("Docker", yes_no(p.has_docker)),
         row("Podman", yes_no(p.has_podman)),
         Line::default(),
-        row("Running as root", yes_no(crate::targets::is_root())),
+        row(crate::platform::ROOT_LABEL, yes_no(crate::targets::is_root())),
         Line::from(Span::styled(
-            "Targets that need root prompt for sudo per run.",
+            crate::platform::ROOT_NOTE,
             Style::default().fg(t.muted),
         )),
     ]);

@@ -8,7 +8,6 @@
 //! shared name buffer plus a 16-byte record each.
 
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, Weak};
@@ -48,7 +47,7 @@ struct FileRec {
 
 impl Children {
     pub(super) fn push_file(&mut self, name: &OsStr, size: u64) {
-        let bytes = name.as_bytes();
+        let bytes = name.as_encoded_bytes();
         self.files.push(FileRec {
             off: self.names.len() as u32,
             len: bytes.len() as u32,
@@ -64,7 +63,10 @@ impl Children {
     }
 
     fn file_name(&self, f: &FileRec) -> &OsStr {
-        OsStr::from_bytes(&self.names[f.off as usize..(f.off + f.len) as usize])
+        let bytes = &self.names[f.off as usize..(f.off + f.len) as usize];
+        // SAFETY: `names` only ever receives whole `as_encoded_bytes` names
+        // (push_file), and each record spans exactly one of them.
+        unsafe { OsStr::from_encoded_bytes_unchecked(bytes) }
     }
 
     /// Non-directory entries as (name, size).
@@ -261,7 +263,7 @@ pub fn invalidate(root: &Arc<DirNode>, path: &Path) -> Invalidation {
         node.version.fetch_add(1, Ordering::Release);
         return Invalidation::Handled;
     }
-    let target = last.as_bytes();
+    let target = last.as_encoded_bytes();
     if let Some(i) = c
         .files
         .iter()
@@ -269,7 +271,7 @@ pub fn invalidate(root: &Arc<DirNode>, path: &Path) -> Invalidation {
     {
         let old = c.files[i].size;
         let new = match &meta {
-            Some(m) if m.is_file() => m.len(),
+            Some(m) if m.is_file() => crate::platform::file_size(m),
             Some(_) => old,
             None => {
                 c.files.remove(i);

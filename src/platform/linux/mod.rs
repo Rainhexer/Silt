@@ -64,6 +64,10 @@ impl Platform for Linux {
         packages::list_installed(&profile.details)
     }
 
+    fn snapshot_sources() -> Vec<crate::snapshots::Source> {
+        crate::snapshots::linux_sources()
+    }
+
     fn known_user_caches() -> &'static [(&'static str, &'static str)] {
         &[
             ("mozilla", "Firefox cache"),

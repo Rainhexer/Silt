@@ -188,6 +188,7 @@ fn project_artifacts(home: &Path) -> Vec<CleanupTarget> {
         .into_iter()
         .filter(|m| m.is_remote())
         .map(|m| m.mount_point)
+        .chain(crate::platform::cloud_folders())
         .collect();
     let mut found = Vec::new();
     walk_projects(home, home, 0, &remote, &mut found);
@@ -200,7 +201,7 @@ fn project_artifacts(home: &Path) -> Vec<CleanupTarget> {
             let project = f.path.parent().unwrap_or(&f.path);
             let shown = project
                 .strip_prefix(home)
-                .map(|p| format!("~/{}", p.display()))
+                .map(|p| Path::new("~").join(p).display().to_string())
                 .unwrap_or_else(|_| project.display().to_string());
             CleanupTarget {
                 id: format!("dev-project-{}", f.path.display()),
@@ -220,8 +221,8 @@ fn project_artifacts(home: &Path) -> Vec<CleanupTarget> {
 }
 
 /// Bounded search for project artifacts under the home directory. Skips
-/// hidden folders, `Library`, remote mounts, and anything inside an artifact
-/// itself.
+/// hidden folders, `Library`, the platform's app-data folders (`AppData`),
+/// remote mounts, and anything inside an artifact itself.
 fn walk_projects(home: &Path, dir: &Path, depth: usize, skip: &[PathBuf], out: &mut Vec<Found>) {
     if depth > PROJECT_DEPTH || skip.iter().any(|s| s == dir) {
         return;
@@ -249,7 +250,9 @@ fn walk_projects(home: &Path, dir: &Path, depth: usize, skip: &[PathBuf], out: &
             continue; // never descend into an artifact
         }
         let hidden = name.starts_with('.')
-            || (depth == 0 && matches!(name.as_ref(), "Library" | "Applications" | "Movies" | "Music" | "Pictures"))
+            || (depth == 0
+                && (matches!(name.as_ref(), "Library" | "Applications" | "Movies" | "Music" | "Pictures")
+                    || crate::platform::skip_home_dir(&name)))
             || name.ends_with(".app");
         if !hidden {
             walk_projects(home, &path, depth + 1, skip, out);
@@ -302,7 +305,8 @@ mod tests {
     fn remote_mounts_are_not_walked() {
         let root = std::env::temp_dir().join(format!("silt-dev-remote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let cloud = root.join("Nextcloud");
+        // Not a name any platform skips by itself: only the mount list may.
+        let cloud = root.join("remote-mount");
         let proj = cloud.join("proj");
         std::fs::create_dir_all(proj.join(".venv")).unwrap();
         std::fs::write(proj.join(".venv/pyvenv.cfg"), "").unwrap();

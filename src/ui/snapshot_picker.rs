@@ -28,13 +28,13 @@ pub fn render(frame: &mut Frame, app: &App) {
         ))),
         SnapPhase::NeedsAuth => {
             lines.push(Line::from(Span::styled(
-                "  Only root can list these snapshots.",
+                "  Only an administrator can list these snapshots.",
                 Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(vec![
                 Span::styled("  Press ", muted),
                 Span::styled("u", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-                Span::styled(" to authenticate with sudo (outside the TUI).", muted),
+                Span::styled(format!(" to {}.", crate::platform::GRANT_HELP), muted),
             ]));
         }
         SnapPhase::Failed(e) => {
@@ -147,7 +147,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         Span::styled(" relist  ", muted),
     ];
     if st.phase == SnapPhase::NeedsAuth {
-        keys.extend([key("u"), Span::styled(" sudo  ", muted)]);
+        keys.extend([key("u"), Span::styled(format!(" {}  ", crate::platform::ADMIN_SHORT), muted)]);
     }
     keys.extend([key("Esc"), Span::styled(" cancel", muted)]);
     lines.push(Line::from(keys));

@@ -602,7 +602,12 @@ impl App {
             }
         }
         if changed {
-            let at = level.entries.get(level.cursor).map(|e| e.path.clone());
+            // At the top (as on entering a folder), stay at the top: during a
+            // live scan the first entry is soon overtaken by growing folders,
+            // and following it dragged the cursor down the list.
+            let at = (level.cursor > 0)
+                .then(|| level.entries.get(level.cursor).map(|e| e.path.clone()))
+                .flatten();
             level
                 .entries
                 .sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
@@ -1542,10 +1547,17 @@ impl App {
         self.snaps.iter().any(|s| s.phase == SnapPhase::NeedsAuth)
     }
 
-    /// `u`: leave the TUI so sudo can ask for a password, then re-list.
+    /// `u`: leave the TUI so sudo can ask for a password, then re-list. On
+    /// Windows: restart Silt as Administrator (any time).
     fn request_snap_auth(&mut self) {
         if self.cleanup_running {
             self.set_status(StatusKind::Busy, "Cleanup in progress — try again when it finishes.");
+        } else if !crate::platform::ELEVATES_INLINE {
+            if crate::targets::is_root() {
+                self.set_status(StatusKind::Info, "Already running as Administrator.");
+            } else {
+                self.pending_snap_auth = true;
+            }
         } else if self.snaps_need_auth() {
             self.pending_snap_auth = true;
         } else {
@@ -1605,7 +1617,7 @@ impl App {
         let phase = self.snaps[i].phase.clone();
         if phase != SnapPhase::Ready {
             let msg = match phase {
-                SnapPhase::NeedsAuth => "Listing snapshots needs sudo — press u to authenticate.",
+                SnapPhase::NeedsAuth => crate::platform::SNAP_AUTH_NOTE,
                 SnapPhase::Loading => "Still listing snapshots…",
                 _ => "Couldn't list snapshots — press r to retry (details in the Log tab).",
             };
@@ -1640,14 +1652,14 @@ impl App {
     /// Leave the TUI so sudo can ask for a password, then re-list every
     /// snapshot set that was waiting on it.
     fn snapshot_sudo(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        if !crate::platform::ELEVATES_INLINE {
+            self.restart_elevated();
+            return Ok(());
+        }
         crate::restore_terminal();
         println!("Silt needs sudo to list your system snapshots (the tools only show them to root).");
         println!("(your password goes directly to sudo; Silt never sees it)\n");
-        let ok = std::process::Command::new("sudo")
-            .arg("-v")
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = crate::platform::admin_authenticate();
         *terminal = crate::init_terminal();
         terminal.clear()?;
         if !ok {
@@ -1661,6 +1673,21 @@ impl App {
         }
         self.set_status(StatusKind::Busy, "Listing snapshots…");
         Ok(())
+    }
+
+    /// Hand over to an elevated copy of Silt (one UAC prompt, new window),
+    /// for OSes that can't elevate single commands. This one quits.
+    fn restart_elevated(&mut self) {
+        match crate::platform::restart_elevated() {
+            Ok(()) => {
+                self.push_log("Restarted as Administrator in a new window.");
+                self.should_quit = true;
+            }
+            Err(e) => self.set_status(
+                StatusKind::Error,
+                format!("Couldn't restart as Administrator: {e}"),
+            ),
+        }
     }
 
     fn handle_log_key(&mut self, code: KeyCode) {
@@ -2194,14 +2221,9 @@ impl App {
     /// then come back and run the cleanup. Keystrokes go straight to sudo;
     /// the event loop never sees them.
     fn sudo_gate_and_execute(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        // Cached credentials (or NOPASSWD)? Then no prompt is needed and the
-        // screen doesn't have to blink at all.
-        let cached = std::process::Command::new("sudo")
-            .args(["-n", "-v"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if cached {
+        // Cached credentials (or NOPASSWD, or an elevated Silt)? Then no
+        // prompt is needed and the screen doesn't have to blink at all.
+        if crate::platform::admin_cached() {
             self.execute_all(false);
             return Ok(());
         }
@@ -2223,14 +2245,24 @@ impl App {
             reasons.push("removing root-owned app files".into());
         }
 
+        if !crate::platform::ELEVATES_INLINE {
+            // Nothing can be elevated from here: run nothing rather than
+            // half the selection, and say how to get the rights.
+            self.push_log(format!(
+                "Needs Administrator: {}. Nothing was run.",
+                reasons.join(", ")
+            ));
+            self.set_status(
+                StatusKind::Warn,
+                "Some marked items need Administrator — press u to restart Silt as Administrator, or unmark them.",
+            );
+            return Ok(());
+        }
+
         crate::restore_terminal();
         println!("Silt needs sudo for: {}", reasons.join(", "));
         println!("(your password goes directly to sudo; Silt never sees it)\n");
-        let authed = std::process::Command::new("sudo")
-            .arg("-v")
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let authed = crate::platform::admin_authenticate();
 
         if !authed {
             *terminal = crate::init_terminal();
@@ -2245,11 +2277,7 @@ impl App {
         // the threaded `sudo -n` path can never work. Detect that and run the
         // cleanup inline instead, letting each sudo command prompt on the
         // terminal that's still suspended below us.
-        let caches = std::process::Command::new("sudo")
-            .args(["-n", "-v"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let caches = crate::platform::admin_cached();
 
         if caches {
             *terminal = crate::init_terminal();
@@ -2478,13 +2506,22 @@ fn uninstall_pkgs_worker(
             continue;
         };
         let (program, full_args) = if needs_root && !am_root {
-            let mut a = if interactive {
-                vec![cmd]
-            } else {
-                vec!["-n".to_string(), cmd]
-            };
-            a.extend(args);
-            ("sudo".to_string(), a)
+            match crate::platform::elevated(&cmd, &args, interactive) {
+                Some(wrapped) => wrapped,
+                None => {
+                    let _ = tx.send(CleanupMsg::Line(format!(
+                        "   ERROR: {}",
+                        crate::platform::ADMIN_NOTE
+                    )));
+                    let _ = tx.send(CleanupMsg::TargetDone {
+                        id: format!("\0pkg:{}", pkg.id),
+                        ok: false,
+                        reclaimed: 0,
+                        new_size: None,
+                    });
+                    continue;
+                }
+            }
         } else {
             (cmd, args)
         };

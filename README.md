@@ -10,19 +10,25 @@ Silt is a free, open-source storage cleaner that lives in your terminal. It's a 
 **Why Silt is different**
 
 - **Fast and tiny.** One Rust binary, instant startup, no daemon, no GUI toolkit.
-- **Safe by design.** A fixed target registry is the only source of deletable paths, risk tiers separate Safe from Caution, and Silt never runs as root.
-- **Platform-aware.** On Linux it purges pacman/apt/dnf/zypper caches, the systemd journal and Flatpak; on macOS it handles Homebrew, Xcode DerivedData, simulators and `~/Library` caches. Containers and user caches the right way on both.
+- **Safe by design.** A fixed target registry is the only source of deletable paths, risk tiers separate Safe from Caution, and Silt never runs as root (on Windows it runs elevated only when you press `u`).
+- **Platform-aware.** On Linux it purges pacman/apt/dnf/zypper caches, the systemd journal and Flatpak; on macOS it handles Homebrew, Xcode DerivedData, simulators and `~/Library` caches; on Windows it finds the gigabytes hiding in temp folders, Windows Update leftovers, shader caches, crash dumps, `Windows.old` and restore points. Containers and user caches the right way everywhere.
 - **Yours to keep.** With an MIT license you can modify, share, tweak and contribute to making the best storage cleaner there is.
 
 ## Install (latest release)
 
-One command on **Linux** (any distro) or **macOS** (Intel or Apple Silicon), no dependencies:
+One command on **Linux** (any distro), **macOS** (Intel or Apple Silicon) or **Windows** (Git Bash/MSYS2), no dependencies:
 
 ```bash
 curl -fsSL https://github.com/Rainhexer/Silt/releases/latest/download/install.sh | sh
 ```
 
-Detects your OS (Linux or macOS) and CPU (x86_64 or ARM), downloads the ~2MB binary built for exactly that platform to `/usr/local/bin` (or `~/.local/bin` if that doesn't exist or isn't writable), and makes `silt` available in your terminal. On macOS, make sure `~/.local/bin` is on your `PATH` if the installer falls back to it.
+Detects your OS and CPU (x86_64 or ARM), downloads the binary built for exactly that platform to `/usr/local/bin` (or `~/.local/bin` if that doesn't exist or isn't writable; always `~/.local/bin` on Windows), and makes `silt` available in your terminal. On macOS, make sure `~/.local/bin` is on your `PATH` if the installer falls back to it.
+
+On **Windows** without a POSIX shell, use PowerShell instead. It installs to `%LOCALAPPDATA%\Programs\silt` and adds that to your user `PATH`, no admin rights needed:
+
+```powershell
+irm https://github.com/Rainhexer/Silt/releases/latest/download/install.ps1 | iex
+```
 
 Re-run the same command to update.
 
@@ -62,6 +68,22 @@ use the name. The detail panel shows every path before you confirm. Running apps
 are asked to quit first. Apple apps are protected. Leftovers are only removed
 once the bundle itself is gone.
 
+**Windows.** Targets cover `%TEMP%` and `C:\Windows\Temp`, Windows Update
+downloads, Delivery Optimization, superseded WinSxS components (DISM), error
+reports and crash dumps (including `MEMORY.DMP` and LiveKernelReports),
+servicing logs, upgrade staging (`$Windows.~BT`) and `Windows.old`, the
+hibernation file, DirectX/NVIDIA/AMD/Intel shader caches, per-profile browser
+caches (Chrome, Edge, Brave, Vivaldi, Opera, Firefox), Electron app caches,
+Store app temp files, Steam and Epic caches, Adobe media cache, old JetBrains
+IDE versions, Scoop/Chocolatey leftovers, old installers in Downloads and the
+Recycle Bin on every drive. The Packages tab lists everything in Settings ›
+Installed apps plus Scoop apps and runs each one's own uninstaller. Shared
+runtimes (Visual C++, .NET, WebView2) are protected. Files another program
+has open are skipped, not reported as failures. System targets need
+Administrator: press `u` to restart Silt elevated (one UAC prompt). System
+Restore points use the same "older than" picker as Linux snapshots, and the
+newest one per drive is always kept.
+
 **System snapshots (Linux).** Restore points made by **Snapper** (one target
 per config), **Timeshift**, **ZFS** and **LVM** show up as Caution targets.
 `Space` on one opens an "older than" picker — 1, 3, 7, 14, 30 or 90 days, or a
@@ -93,16 +115,18 @@ src/
   ui/           ratatui rendering
   platform/     the only OS-specific code
     mod.rs        `Platform` trait + shared system profile
-    unix.rs       helpers for every Unix-like OS
+    unix.rs       OS layer for every Unix-like OS (sudo, permissions, time)
     linux/        pacman/apt/dnf/zypper, journald, Flatpak, Snap
     macos/        Homebrew, Xcode, ~/Library
+    windows/      temp/update/dump folders, shader caches, installed programs
+      sys.rs        Windows OS layer (elevation, file attributes, time)
 ```
 
 Everything outside `platform/` is platform-agnostic, so a fix there lands on
 every OS. Each release binary compiles in exactly one backend. Adding an OS is
 described in [docs/PLATFORMS.md](docs/PLATFORMS.md).
 
-The target registry is the only source of deletable paths. Never runs as root.
+The target registry is the only source of deletable paths. Never runs as root (Windows: only when you restart it elevated with `u`).
 
 ## License
 

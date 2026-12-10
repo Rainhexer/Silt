@@ -1,5 +1,5 @@
 //! System restore points: filesystem snapshots made by Snapper, Timeshift,
-//! ZFS and LVM.
+//! ZFS and LVM, and Windows shadow copies (System Restore).
 //!
 //! Each detected snapshot set (one per Snapper config, one each for the
 //! others) becomes a single Caution-tier cleanup target. Which snapshots it
@@ -8,14 +8,16 @@
 //! (Snapper's booted/default snapshot, held or cloned ZFS snapshots, an LVM
 //! snapshot mid-merge) are never part of any choice.
 
-// Detection only runs on Linux; elsewhere the backends are compiled but idle.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Every OS compiles every tool's parser; each platform backend only
+// constructs the sources it has (`Platform::snapshot_sources`).
+#![allow(dead_code)]
 
 mod btrfs;
 mod lvm;
 mod snapper;
 pub mod time;
 mod timeshift;
+mod vss;
 mod zfs;
 
 use std::path::PathBuf;
@@ -32,6 +34,8 @@ pub enum Source {
     Timeshift,
     Zfs,
     Lvm,
+    /// Windows Volume Shadow Copies (System Restore points), all drives.
+    Vss,
 }
 
 impl Source {
@@ -41,6 +45,7 @@ impl Source {
             Source::Timeshift => "snapshots-timeshift".into(),
             Source::Zfs => "snapshots-zfs".into(),
             Source::Lvm => "snapshots-lvm".into(),
+            Source::Vss => "snapshots-restore-points".into(),
         }
     }
 
@@ -53,6 +58,7 @@ impl Source {
             Source::Timeshift => "Timeshift".into(),
             Source::Zfs => "ZFS".into(),
             Source::Lvm => "LVM".into(),
+            Source::Vss => "System Restore".into(),
         }
     }
 
@@ -64,6 +70,7 @@ impl Source {
             Source::Timeshift => timeshift::list(),
             Source::Zfs => zfs::list(),
             Source::Lvm => lvm::list(),
+            Source::Vss => vss::list(),
         }?;
         listing.snaps.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.key.cmp(&b.key)));
         Ok(listing)
@@ -82,7 +89,7 @@ impl Source {
             Source::Snapper { subvolume, .. } => snapper::measure(subvolume, listing, cancel, report),
             Source::Timeshift => timeshift::measure(listing, cancel, report),
             Source::Zfs => zfs::measure(listing, cancel, report),
-            Source::Lvm => listing.exact,
+            Source::Lvm | Source::Vss => listing.exact,
         }
     }
 
@@ -92,6 +99,7 @@ impl Source {
             Source::Timeshift => timeshift::delete_commands(doomed),
             Source::Zfs => zfs::delete_commands(doomed),
             Source::Lvm => lvm::delete_commands(doomed),
+            Source::Vss => vss::delete_commands(doomed),
         }
     }
 }
@@ -100,9 +108,10 @@ impl Source {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// What the delete command takes: Snapper number, Timeshift name, full
-    /// ZFS `dataset@snap`, LVM `vg/lv`.
+    /// ZFS `dataset@snap`, LVM `vg/lv`, shadow copy `{GUID}`.
     pub key: String,
-    /// Snapper config, ZFS dataset, LVM volume group (empty for Timeshift).
+    /// Snapper config, ZFS dataset, LVM volume group, drive (empty for
+    /// Timeshift).
     pub group: String,
     /// Creation time, Unix seconds.
     pub created: i64,
@@ -224,11 +233,11 @@ impl Cutoff {
 /// memoized: the registry and the app both ask.
 pub fn sources() -> &'static [Source] {
     static SOURCES: OnceLock<Vec<Source>> = OnceLock::new();
-    SOURCES.get_or_init(detect)
+    SOURCES.get_or_init(crate::platform::snapshot_sources)
 }
 
-#[cfg(target_os = "linux")]
-fn detect() -> Vec<Source> {
+/// The Linux snapshot tools that are installed and in use.
+pub fn linux_sources() -> Vec<Source> {
     use crate::platform::binary_exists;
     let mut out: Vec<Source> = Vec::new();
     if binary_exists("snapper") {
@@ -248,11 +257,6 @@ fn detect() -> Vec<Source> {
         out.push(Source::Lvm);
     }
     out
-}
-
-#[cfg(not(target_os = "linux"))]
-fn detect() -> Vec<Source> {
-    Vec::new()
 }
 
 pub fn source_for(target_id: &str) -> Option<&'static Source> {
@@ -316,13 +320,19 @@ pub fn resolve_headless(target_id: &str, cutoff: &Cutoff) -> anyhow::Result<Opti
     let src = source_for(target_id)
         .ok_or_else(|| anyhow::anyhow!("'{target_id}' is not a snapshot target"))?;
     let mut listing = match src.list() {
-        Err(RunErr::NeedsAuth) => {
+        Err(RunErr::NeedsAuth) if crate::platform::ELEVATES_INLINE => {
             eprintln!("Listing {} snapshots needs sudo.", src.title());
-            let ok = Command::new("sudo").arg("-v").status().map(|s| s.success()).unwrap_or(false);
-            if !ok {
+            if !crate::platform::admin_authenticate() {
                 anyhow::bail!("sudo authentication failed");
             }
             src.list()
+        }
+        Err(RunErr::NeedsAuth) => {
+            anyhow::bail!(
+                "listing {} snapshots needs {}: run Silt as Administrator",
+                src.title(),
+                crate::platform::ADMIN_NAME
+            )
         }
         r => r,
     }
@@ -359,14 +369,16 @@ pub enum RunErr {
 impl std::fmt::Display for RunErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RunErr::NeedsAuth => f.write_str("needs sudo"),
+            RunErr::NeedsAuth => write!(f, "needs {}", crate::platform::ADMIN_NAME),
             RunErr::Failed(e) => f.write_str(e),
         }
     }
 }
 
-/// Run a read-only command and capture stdout: as ourselves first, then via
-/// `sudo -n` (never prompts — the TUI asks for credentials separately).
+/// Run a read-only command and capture stdout: as ourselves first, then
+/// elevated without prompting (`sudo -n` — the TUI asks for credentials
+/// separately). Where the OS can't elevate one command (Windows), a failure
+/// as a regular user means Silt must be restarted as Administrator.
 pub(crate) fn capture_priv(cmd: &str, args: &[&str]) -> Result<String, RunErr> {
     let direct = Command::new(cmd).args(args).env("LC_ALL", "C").output();
     let first_err = match direct {
@@ -377,11 +389,15 @@ pub(crate) fn capture_priv(cmd: &str, args: &[&str]) -> Result<String, RunErr> {
     if crate::targets::is_root() {
         return Err(RunErr::Failed(first_err));
     }
-    let out = Command::new("sudo")
-        .args(["-n", "env", "LC_ALL=C", cmd])
-        .args(args)
+    let mut env_args: Vec<String> = vec!["LC_ALL=C".into(), cmd.into()];
+    env_args.extend(args.iter().map(|a| a.to_string()));
+    let Some((program, full_args)) = crate::platform::elevated("env", &env_args, false) else {
+        return Err(RunErr::NeedsAuth);
+    };
+    let out = Command::new(&program)
+        .args(&full_args)
         .output()
-        .map_err(|e| RunErr::Failed(format!("running sudo: {e}")))?;
+        .map_err(|e| RunErr::Failed(format!("running {program}: {e}")))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }

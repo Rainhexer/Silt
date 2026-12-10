@@ -1,5 +1,5 @@
 //! TOML config: `<config dir>/silt/config.toml` (`~/.config` on Linux,
-//! `~/Library/Application Support` on macOS).
+//! `~/Library/Application Support` on macOS, `%APPDATA%` on Windows).
 
 use std::path::PathBuf;
 
@@ -30,7 +30,7 @@ pub struct ScanConfig {
 impl Default for ScanConfig {
     fn default() -> Self {
         ScanConfig {
-            default_root: "/".into(),
+            default_root: crate::platform::default_scan_root().to_string_lossy().into_owned(),
             exclude_paths: crate::platform::default_scan_excludes(),
             follow_symlinks: false,
             include_remote_mounts: false,
@@ -164,7 +164,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     }
-    if let Some(rest) = path.strip_prefix("~/") {
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }

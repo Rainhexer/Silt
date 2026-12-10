@@ -160,7 +160,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     }
     if tg.needs_sudo() {
         lines.push(Line::from(Span::styled(
-            "  Runs via sudo — you'll be asked for your password outside the TUI.",
+            format!("  {}", crate::platform::ADMIN_NOTE),
             Style::default().fg(risk_color(t, tg.risk)),
         )));
     }
@@ -177,7 +177,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
 fn snapshot_size_cell(app: &App, st: &SnapState) -> String {
     match (&st.phase, &st.cutoff) {
         (SnapPhase::Loading, _) => format!("{} listing", spinner(app)),
-        (SnapPhase::NeedsAuth, _) => "needs sudo".into(),
+        (SnapPhase::NeedsAuth, _) => crate::platform::NEEDS_ADMIN_CELL.into(),
         (SnapPhase::Failed(_), _) => "error".into(),
         // No age chosen yet: everything the set holds.
         (SnapPhase::Ready, None) => fit10(st.listing.estimate(i64::MAX).display()),
@@ -198,7 +198,7 @@ fn snapshot_status(app: &App, st: &SnapState) -> String {
     let now = time::now();
     match &st.phase {
         SnapPhase::Loading => format!("{} Listing snapshots…", spinner(app)),
-        SnapPhase::NeedsAuth => "Listing needs root — press u to grant sudo.".into(),
+        SnapPhase::NeedsAuth => crate::platform::SNAP_AUTH_NOTE.into(),
         SnapPhase::Failed(e) => format!("Couldn't list snapshots: {e}"),
         SnapPhase::Ready => {
             let snaps: Vec<_> = st.listing.deletable().collect();

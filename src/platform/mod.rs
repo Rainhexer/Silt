@@ -24,8 +24,26 @@ use crate::config::Config;
 use crate::packages::Package;
 use crate::targets::CleanupTarget;
 
+// ---- OS layer: privileges, file identity, permissions, local time ----
+//
+// Shared by every backend of one OS family, so it sits beside the backends
+// rather than in them. Both implementations export the same items; the
+// list below is the contract.
+
 #[cfg(unix)]
 pub mod unix;
+#[cfg(unix)]
+use self::unix as os;
+#[cfg(windows)]
+use self::windows::sys as os;
+
+pub use self::os::{
+    admin_authenticate, admin_cached, admin_empty_command, admin_refresh, admin_remove_command,
+    device_id, dir_key, elevated, file_size, is_in_use, is_root, local_offset, make_tree_writable,
+    path_needs_root, restart_elevated, terminate, ADMIN_NAME, ADMIN_NOTE, ADMIN_PREFIX, ADMIN_SHORT,
+    ELEVATES_INLINE, GRANT_ACTION, GRANT_HELP, NEEDS_ADMIN_CELL, ROOT_LABEL, ROOT_NOTE,
+    SNAP_AUTH_NOTE,
+};
 
 // ---- backend selection: the one place that maps an OS to its backend ----
 
@@ -39,7 +57,12 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub type Current = macos::MacOs;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub type Current = windows::Windows;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 compile_error!(
     "Silt has no backend for this OS yet. See docs/PLATFORMS.md to add one \
      (implement the `Platform` trait in src/platform/<os>/)."
@@ -52,7 +75,8 @@ pub type Details = <Current as Platform>::Details;
 /// The contract every OS backend fulfils. Methods are associated functions
 /// (no `self`): a backend is a namespace, not an object.
 pub trait Platform {
-    /// Short OS key: `"linux"`, `"macos"`. Matches the release asset naming.
+    /// Short OS key: `"linux"`, `"macos"`, `"windows"`. Matches the release
+    /// asset naming.
     const NAME: &'static str;
 
     /// Command that opens a path in the desktop file manager.
@@ -119,6 +143,29 @@ pub trait Platform {
 
     /// Default `scan.exclude_paths`: pseudo-filesystems and mount roots.
     fn default_scan_excludes() -> Vec<PathBuf>;
+
+    /// Default `scan.default_root`: what the Directories tab scans.
+    fn default_scan_root() -> PathBuf {
+        PathBuf::from("/")
+    }
+
+    /// Folders directly under `~` the project-artifact search must not enter
+    /// (app data that holds `node_modules` belonging to installed apps).
+    fn skip_home_dir(_name: &str) -> bool {
+        false
+    }
+
+    /// Cloud-sync folders that aren't mounts (OneDrive, Nextcloud, Dropbox
+    /// virtual files). Treated like remote mounts: never searched for
+    /// project artifacts, since deleting there deletes on every device.
+    fn cloud_folders() -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Snapshot / restore-point sets present on this system.
+    fn snapshot_sources() -> Vec<crate::snapshots::Source> {
+        Vec::new()
+    }
 
     /// Paths that must never be handed to a recursive delete.
     fn protected_paths(home: Option<&Path>) -> Vec<PathBuf>;
@@ -237,6 +284,22 @@ pub fn default_scan_excludes() -> Vec<PathBuf> {
     Current::default_scan_excludes()
 }
 
+pub fn default_scan_root() -> PathBuf {
+    Current::default_scan_root()
+}
+
+pub fn skip_home_dir(name: &str) -> bool {
+    Current::skip_home_dir(name)
+}
+
+pub fn cloud_folders() -> Vec<PathBuf> {
+    Current::cloud_folders()
+}
+
+pub fn snapshot_sources() -> Vec<crate::snapshots::Source> {
+    Current::snapshot_sources()
+}
+
 pub fn protected_paths() -> Vec<PathBuf> {
     Current::protected_paths(dirs::home_dir().as_deref())
 }
@@ -255,16 +318,19 @@ pub fn open_in_file_manager(path: &Path) -> std::io::Result<&'static str> {
         .map(|_| Current::OPEN_COMMAND)
 }
 
-pub use self::unix::{is_root, path_needs_root};
-
 // ---- small helpers every backend uses ----
 
-/// True when `name` is an executable on `PATH`.
+/// True when `name` is an executable on `PATH` (`name.exe` and friends on
+/// Windows).
 pub fn binary_exists(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
+    std::env::split_paths(&path_var).any(|dir| {
+        os::EXE_SUFFIXES
+            .iter()
+            .any(|ext| dir.join(format!("{name}{ext}")).is_file())
+    })
 }
 
 /// Run a command with a C locale (parsers depend on English field names and

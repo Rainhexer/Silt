@@ -9,26 +9,22 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Unix time of a local wall-clock moment (DST resolved by the C library).
+/// Unix time of a local wall-clock moment (DST resolved with the OS time
+/// zone rules for that date).
 pub fn local_ts(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
         return None;
     }
-    // SAFETY: zeroed `tm` is a valid value; mktime only reads/normalizes it.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = y - 1900;
-    tm.tm_mon = mo as i32 - 1;
-    tm.tm_mday = d as i32;
-    tm.tm_hour = h as i32;
-    tm.tm_min = mi as i32;
-    tm.tm_sec = s as i32;
-    tm.tm_isdst = -1;
-    let t = unsafe { libc::mktime(&mut tm) };
-    // mktime normalizes out-of-range days (Feb 31 -> Mar 3): reject those.
-    if t == -1 || tm.tm_mday != d as i32 || tm.tm_mon != mo as i32 - 1 {
+    // Reject days the month doesn't have (Feb 31).
+    if civil_from_days(days_from_civil(y, mo, d)) != (y, mo, d) {
         return None;
     }
-    Some(t as i64)
+    let wall = utc_ts(y, mo, d, h, mi, s);
+    // The offset depends on the instant we're solving for: guess with the
+    // offset at the wall time read as UTC, then correct once (enough unless
+    // the moment falls inside a DST jump).
+    let guess = wall - crate::platform::local_offset(wall);
+    Some(wall - crate::platform::local_offset(guess))
 }
 
 /// Unix time of a UTC calendar moment.
@@ -47,33 +43,39 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn local_tm(ts: i64) -> libc::tm {
-    // SAFETY: localtime_r writes into our zeroed struct; nothing is retained.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let t = ts as libc::time_t;
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    tm
+/// Inverse of [`days_from_civil`]: (year, month, day).
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = (yoe + era * 400 + i64::from(m <= 2)) as i32;
+    (y, m, d)
+}
+
+/// Local calendar fields of `ts`: (year, month, day, hour, minute).
+fn local_parts(ts: i64) -> (i32, u32, u32, u32, u32) {
+    let t = ts + crate::platform::local_offset(ts);
+    let (y, m, d) = civil_from_days(t.div_euclid(86_400));
+    let secs = t.rem_euclid(86_400);
+    (y, m, d, (secs / 3600) as u32, (secs % 3600 / 60) as u32)
 }
 
 /// `2026-11-04`
 pub fn fmt_date(ts: i64) -> String {
-    let tm = local_tm(ts);
-    format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+    let (y, m, d, _, _) = local_parts(ts);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// `2026-11-04 13:05`
 pub fn fmt_datetime(ts: i64) -> String {
-    let tm = local_tm(ts);
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
+    let (y, m, d, h, mi) = local_parts(ts);
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}")
 }
-
 
 /// Parse a local date/time written with any separators:
 /// `2026-11-04`, `2026-11-04 13:05:00`, `2026-11-04_13-05-00` (Timeshift).

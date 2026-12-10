@@ -5,7 +5,8 @@
 //! workers steal whole subtrees and all cores (and the drive's command queue)
 //! stay busy regardless of how lopsided the tree is.
 //!
-//! Syscall budget per entry is kept minimal:
+//! Syscall budget per entry is kept minimal (Linux shown; Windows gets
+//! type and size straight from the directory listing):
 //! - the entry type comes from `getdents` (`d_type`), no stat needed;
 //! - regular files get one `statx`, issued relative to the already-open
 //!   directory fd (`DirEntry::metadata`), so the kernel never re-resolves the
@@ -17,13 +18,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::tree::{Children, DirNode};
+use crate::platform;
 use super::ScanEvent;
 
 /// Shared pool for every walk (scans, rescans, target sizing).
@@ -120,20 +121,27 @@ impl Walk {
                 return None;
             }
         };
-        self.accept_dir_meta(parent, may_cross, &md)
+        self.accept_dir_meta(parent, may_cross, path, &md)
     }
 
-    fn accept_dir_meta(&self, parent: &DirNode, may_cross: bool, md: &std::fs::Metadata) -> Option<u64> {
-        if !may_cross && md.dev() != parent.dev {
+    fn accept_dir_meta(
+        &self,
+        parent: &DirNode,
+        may_cross: bool,
+        path: &Path,
+        md: &std::fs::Metadata,
+    ) -> Option<u64> {
+        let dev = platform::device_id(md);
+        if !may_cross && dev != parent.dev {
             return None;
         }
         if self.follow_symlinks {
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            if !seen.insert((md.dev(), md.ino())) {
+            if !seen.insert(platform::dir_key(path, md)) {
                 return None;
             }
         }
-        Some(md.dev())
+        Some(dev)
     }
 }
 
@@ -177,7 +185,7 @@ fn walk_dir<'s>(w: &'s Walk, s: &rayon::Scope<'s>, node: Arc<DirNode>) {
             }
         } else if ft.is_file() {
             let size = match entry.metadata() {
-                Ok(m) => m.len(),
+                Ok(m) => platform::file_size(&m),
                 Err(e) => {
                     w.warn(&entry.path(), e);
                     0
@@ -189,13 +197,14 @@ fn walk_dir<'s>(w: &'s Walk, s: &rayon::Scope<'s>, node: Arc<DirNode>) {
             let path = node.path().join(&name);
             match std::fs::metadata(&path) {
                 Ok(md) if md.is_dir() => {
-                    if let Some(dev) = w.accept_dir_meta(&node, node.is_tree_root(), &md) {
+                    if let Some(dev) = w.accept_dir_meta(&node, node.is_tree_root(), &path, &md) {
                         children.dirs.push(DirNode::new_child(path, &node, dev));
                     }
                 }
                 Ok(md) => {
-                    bytes += md.len();
-                    children.push_file(&name, md.len());
+                    let size = platform::file_size(&md);
+                    bytes += size;
+                    children.push_file(&name, size);
                 }
                 // Dangling link: list it, it occupies (next to) nothing.
                 Err(_) => children.push_file(&name, 0),
@@ -228,7 +237,7 @@ fn walk_dir<'s>(w: &'s Walk, s: &rayon::Scope<'s>, node: Arc<DirNode>) {
 pub fn path_size(path: &Path) -> u64 {
     let Ok(md) = std::fs::metadata(path) else { return 0 };
     if md.is_file() {
-        return md.len();
+        return platform::file_size(&md);
     }
     if !md.is_dir() {
         return 0;
@@ -247,7 +256,7 @@ fn sum_dir<'s>(s: &rayon::Scope<'s>, dir: PathBuf, total: &'s AtomicU64) {
             let sub = entry.path();
             s.spawn(move |s| sum_dir(s, sub, total));
         } else if ft.is_file() {
-            bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            bytes += entry.metadata().map(|m| platform::file_size(&m)).unwrap_or(0);
         }
     }
     total.fetch_add(bytes, Ordering::Relaxed);

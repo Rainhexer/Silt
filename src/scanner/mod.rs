@@ -10,7 +10,6 @@ pub mod mounts;
 pub mod tree;
 pub mod walker;
 
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -78,7 +77,7 @@ impl ScanHandle {
 
 /// Start scanning `root` into a fresh tree on a background thread.
 pub fn start_scan(root: PathBuf, opts: ScanOptions) -> ScanHandle {
-    let dev = std::fs::metadata(&root).map(|m| m.dev()).unwrap_or(0);
+    let dev = std::fs::metadata(&root).map(|m| crate::platform::device_id(&m)).unwrap_or(0);
     let node = DirNode::new_root(root, dev);
     spawn_walk(node, opts)
 }
@@ -142,6 +141,29 @@ mod tests {
             .unwrap()
     }
 
+    /// A directory link the walker must list but not enter.
+    #[cfg(unix)]
+    fn link(target: &Path, at: &Path) {
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    /// A junction: Windows' unprivileged directory link (symlinks need
+    /// Developer Mode).
+    #[cfg(windows)]
+    fn link(target: &Path, at: &Path) {
+        let ok = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(at)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J failed");
+    }
+
     fn fixture(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("silt-scan-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -150,7 +172,7 @@ mod tests {
         write(&root.join("b/z.bin"), 7);
         write(&root.join("skip/big.bin"), 1000);
         write(&root.join("top.txt"), 3);
-        std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
+        link(&root.join("a"), &root.join("link"));
         root
     }
 

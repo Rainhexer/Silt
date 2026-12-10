@@ -213,7 +213,10 @@ fn render_selection_summary(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(" review & clean all", Style::default().fg(t.muted)),
     ];
     if app.selection_needs_root() {
-        hint.push(Span::styled("  · needs sudo", Style::default().fg(t.warn)));
+        hint.push(Span::styled(
+            format!("  · needs {}", crate::platform::ADMIN_NAME),
+            Style::default().fg(t.warn),
+        ));
     }
     lines.push(Line::from(hint));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -391,7 +394,7 @@ fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
         Tab::SysInfo => vec![],
     };
     if app.snaps_need_auth() {
-        pairs.push(("u", "grant sudo (snapshots)"));
+        pairs.push(("u", crate::platform::GRANT_ACTION));
     }
     pairs.extend([
         ("⏎", "clean selected"),
@@ -610,7 +613,7 @@ fn render_confirm_overlay(frame: &mut Frame, app: &App) {
     ]));
     if app.selection_needs_root() {
         lines.push(Line::from(Span::styled(
-            "  Needs sudo — the password prompt appears outside the TUI.",
+            format!("  {}", crate::platform::ADMIN_NOTE),
             Style::default().fg(t.muted),
         )));
     }
@@ -694,7 +697,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         key("Space", "mark / unmark in any list tab"),
         key("⏎", "review & clean everything marked, all tabs"),
         key("x", "cancel a running cleanup (Silt keeps running)"),
-        key("u", "grant sudo so system snapshots can be listed"),
+        key("u", crate::platform::GRANT_HELP),
         key("?", "this help"),
         key("q / Ctrl-c", "quit"),
         Line::default(),

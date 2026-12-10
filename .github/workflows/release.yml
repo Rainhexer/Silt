@@ -24,7 +24,7 @@ jobs:
     strategy:
       matrix:
         # One entry per platform/CPU. Asset names (silt-<target>.tar.gz) are
-        # what install.sh downloads.
+        # what install.sh downloads; Windows also gets a .zip for install.ps1.
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
@@ -34,6 +34,10 @@ jobs:
             os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -43,4 +47,6 @@ jobs:
           bin: silt
           target: ${{ matrix.target }}
           archive: silt-${{ matrix.target }}
+          tar: all
+          zip: windows
           token: ${{ secrets.GITHUB_TOKEN }}
