@@ -273,6 +273,13 @@ pub struct App {
     /// session, in completion order.
     pub session_freed: Vec<(Category, String, u64)>,
 
+    // System tab: line cursor, folded sections, OS health probe results.
+    pub sys_cursor: usize,
+    pub sys_collapsed: [bool; ui::sysinfo_tab::SECTIONS],
+    pub platform_health: Vec<crate::health::Finding>,
+    pub health_loading: bool,
+    health_rx: Option<Receiver<Vec<crate::health::Finding>>>,
+
     pub show_help: bool,
     /// Startup popup: the OS withholds a permission (macOS Full Disk Access).
     pub access_issue: Option<crate::platform::AccessIssue>,
@@ -359,6 +366,11 @@ impl App {
             cleanup_failures: 0,
             session_reclaimed: 0,
             session_freed: Vec::new(),
+            sys_cursor: 0,
+            sys_collapsed: [false; ui::sysinfo_tab::SECTIONS],
+            platform_health: Vec::new(),
+            health_loading: false,
+            health_rx: None,
             show_help: false,
             access_issue: crate::platform::access_issue(),
             status: String::new(),
@@ -368,6 +380,7 @@ impl App {
             dragging: false,
         };
         app.start_target_sizing();
+        app.start_health_checks();
         for i in 0..app.snaps.len() {
             app.load_snapshots(i);
         }
@@ -650,6 +663,13 @@ impl App {
     }
 
     fn drain_channels(&mut self) {
+        if let Some(rx) = &self.health_rx {
+            if let Ok(findings) = rx.try_recv() {
+                self.platform_health = findings;
+                self.health_loading = false;
+                self.health_rx = None;
+            }
+        }
         // Scan events. Sizes and listings are read straight from the tree in
         // `sync_level`; the channels only carry warnings and completion.
         if !self.scans.is_empty() {
@@ -1037,7 +1057,7 @@ impl App {
             Tab::Packages => self.handle_pkg_key(code),
             Tab::Apps => self.handle_app_key(code),
             Tab::Log => self.handle_log_key(code),
-            Tab::SysInfo => {}
+            Tab::SysInfo => self.handle_sys_key(code),
         }
     }
 
@@ -1661,6 +1681,86 @@ impl App {
         }
         self.set_status(StatusKind::Busy, "Listing snapshots…");
         Ok(())
+    }
+
+    // ---- system tab ----
+
+    /// Run the OS health probes (they spawn commands) off the UI thread.
+    fn start_health_checks(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let profile = self.profile.clone();
+        self.health_loading = true;
+        self.health_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("silt-health".into())
+            .spawn(move || {
+                let _ = tx.send(crate::platform::health_checks(&profile));
+            })
+            .expect("failed to spawn health check thread");
+    }
+
+    fn handle_sys_key(&mut self, code: KeyCode) {
+        let rows = ui::sysinfo_tab::rows(self);
+        let selectable: Vec<usize> =
+            (0..rows.len()).filter(|&i| rows[i].selectable).collect();
+        // Current position among selectable rows (snap forward if the rows
+        // shifted under the cursor, e.g. a finding disappeared).
+        let pos = selectable
+            .iter()
+            .position(|&i| i >= self.sys_cursor)
+            .unwrap_or(selectable.len().saturating_sub(1));
+        let page = 10;
+        let target = match code {
+            KeyCode::Down | KeyCode::Char('j') => Some(pos + 1),
+            KeyCode::Up | KeyCode::Char('k') => Some(pos.saturating_sub(1)),
+            KeyCode::PageDown => Some(pos + page),
+            KeyCode::PageUp => Some(pos.saturating_sub(page)),
+            KeyCode::Char('g') | KeyCode::Home => Some(0),
+            KeyCode::Char('G') | KeyCode::End => Some(usize::MAX),
+            _ => None,
+        };
+        if let Some(target) = target {
+            if let Some(&row) = selectable.get(target.min(selectable.len().saturating_sub(1))) {
+                self.sys_cursor = row;
+            }
+            return;
+        }
+        match code {
+            KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
+                let action = selectable
+                    .get(pos)
+                    .and_then(|&i| rows[i].action.clone());
+                match action {
+                    Some(ui::sysinfo_tab::RowAction::Toggle(idx)) => {
+                        self.sys_collapsed[idx] = !self.sys_collapsed[idx];
+                        // The header row itself doesn't move when its body folds.
+                        if let Some(&i) = selectable.get(pos) {
+                            self.sys_cursor = i;
+                        }
+                    }
+                    Some(ui::sysinfo_tab::RowAction::Jump(jump)) => self.jump_to(jump),
+                    None => {}
+                }
+            }
+            KeyCode::Char('r') => {
+                self.mounts = list_mounts();
+                if !self.health_loading {
+                    self.start_health_checks();
+                }
+                self.set_status(StatusKind::Info, "Refreshed filesystems and health checks.");
+            }
+            _ => {}
+        }
+    }
+
+    /// Follow a health finding to where it can be fixed.
+    fn jump_to(&mut self, jump: crate::health::Jump) {
+        self.switch_tab(Tab::Targets);
+        if let crate::health::Jump::Target(id) = jump {
+            if let Some(pos) = self.targets.iter().position(|t| t.id == id) {
+                self.target_cursor = pos;
+            }
+        }
     }
 
     fn handle_log_key(&mut self, code: KeyCode) {

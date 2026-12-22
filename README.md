@@ -48,8 +48,15 @@ There is no dry-run mode. In the TUI, deletion happens only after an explicit
 
 Five tabs (Tab/Shift-Tab, 1-5): **Directories** (ncdu-style drill), **Targets** (curated
 targets with risk tiers), **Packages** (installed packages), **System**
-(mounts/pressure), **Log** (action log). On macOS a sixth tab, **Apps**, sits
+(health, storage, machine profile), **Log** (action log). On macOS a sixth tab, **Apps**, sits
 after Packages (so keys run 1-6).
+
+**System** opens with a health check: filesystems over 85% full or low on
+inodes, a large journal, old kernels, core dumps, a big package cache or trash,
+and on Linux failed systemd units and a pending reboot (kernel upgraded but not
+yet running). `→`/Space on a finding jumps to the target that fixes it; on a
+section header it folds the section. `r` re-reads filesystems and reruns the
+checks.
 
 **Apps (macOS)** lists every `.app` in `/Applications` and `~/Applications`
 with its total footprint and when it was last opened. `s` cycles the sort

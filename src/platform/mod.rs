@@ -21,6 +21,7 @@ use serde::Serialize;
 
 use crate::apps::InstalledApp;
 use crate::config::Config;
+use crate::health::Finding;
 use crate::packages::Package;
 use crate::targets::CleanupTarget;
 
@@ -67,6 +68,12 @@ pub trait Platform {
 
     /// Rows for the System tab, after the shared OS/kernel rows.
     fn info_rows(details: &Self::Details) -> Vec<InfoRow>;
+
+    /// OS-specific health findings for the System tab (failed services,
+    /// pending reboot, …). May run commands: called off the UI thread.
+    fn health_checks(_profile: &SystemProfile) -> Vec<Finding> {
+        Vec::new()
+    }
 
     /// Cleanup targets only this platform has (package manager caches,
     /// system logs, trash, …). Shared targets (user caches, containers) are
@@ -185,6 +192,10 @@ impl SystemProfile {
 
 pub fn info_rows(profile: &SystemProfile) -> Vec<InfoRow> {
     Current::info_rows(&profile.details)
+}
+
+pub fn health_checks(profile: &SystemProfile) -> Vec<Finding> {
+    Current::health_checks(profile)
 }
 
 pub fn targets(profile: &SystemProfile, config: &Config) -> Vec<CleanupTarget> {

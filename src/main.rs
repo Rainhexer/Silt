@@ -3,6 +3,7 @@
 mod app;
 mod apps;
 mod config;
+mod health;
 mod packages;
 mod platform;
 mod scanner;

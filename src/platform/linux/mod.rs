@@ -1,6 +1,7 @@
 //! Linux backend: distro package managers, systemd journal, Flatpak, Snap.
 
 mod flatpak;
+mod health;
 mod package_cache;
 mod packages;
 mod system_logs;
@@ -49,6 +50,10 @@ impl Platform for Linux {
             InfoRow::Flag("Snap", d.has_snap),
             InfoRow::Flag("Nix", d.has_nix),
         ]
+    }
+
+    fn health_checks(profile: &SystemProfile) -> Vec<crate::health::Finding> {
+        health::checks(&profile.details)
     }
 
     fn targets(profile: &SystemProfile, config: &Config) -> Vec<CleanupTarget> {

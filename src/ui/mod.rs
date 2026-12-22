@@ -8,7 +8,7 @@ mod log_tab;
 mod overview;
 mod packages_tab;
 mod snapshot_picker;
-mod sysinfo_tab;
+pub mod sysinfo_tab;
 pub mod theme;
 
 use humansize::{format_size, BINARY};
@@ -388,7 +388,12 @@ fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             v
         }
         Tab::Log => vec![("j/k", "scroll"), ("g/G", "top/bottom")],
-        Tab::SysInfo => vec![],
+        Tab::SysInfo => vec![
+            ("j/k", "move"),
+            ("g/G", "top/bottom"),
+            ("Space/→", "fold section · go fix"),
+            ("r", "refresh"),
+        ],
     };
     if app.snaps_need_auth() {
         pairs.push(("u", "grant sudo (snapshots)"));
@@ -731,6 +736,11 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         ]);
     }
     lines.extend([
+        section("System"),
+        key("j k / g G", "move / jump to top, bottom"),
+        key("Space / →", "fold a section · jump to a finding's fix"),
+        key("r", "refresh filesystems and health checks"),
+        Line::default(),
         section("Log"),
         key("j k / g G", "scroll / jump to top, bottom"),
         Line::default(),

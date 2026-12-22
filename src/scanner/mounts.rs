@@ -79,6 +79,10 @@ pub struct MountInfo {
     /// like /home or /var/log). They all report the same pool-wide
     /// capacity, so they are folded into one entry instead of repeating it.
     pub aliases: Vec<PathBuf>,
+    /// Inode capacity and free count. Zero total = the filesystem has no
+    /// fixed inode table (btrfs, ZFS, APFS) or it couldn't be queried.
+    pub inodes_total: u64,
+    pub inodes_free: u64,
 }
 
 impl MountInfo {
@@ -91,6 +95,16 @@ impl MountInfo {
 
     pub fn is_remote(&self) -> bool {
         self.kind.is_remote()
+    }
+
+    /// Fraction of inodes in use, or None when the filesystem allocates
+    /// them dynamically (so running out isn't a thing).
+    pub fn inode_fraction(&self) -> Option<f64> {
+        if self.inodes_total == 0 {
+            return None;
+        }
+        let used = self.inodes_total.saturating_sub(self.inodes_free);
+        Some(used as f64 / self.inodes_total as f64)
     }
 
     /// True when the reported capacity is a placeholder, not a real quota.
@@ -118,6 +132,7 @@ pub fn list_mounts() -> Vec<MountInfo> {
                 return None;
             }
             let available = disk.available_space();
+            let (inodes_total, inodes_free) = inode_counts(disk.mount_point());
             Some(MountInfo {
                 device: disk.name().to_string_lossy().into_owned(),
                 mount_point: disk.mount_point().to_path_buf(),
@@ -127,6 +142,8 @@ pub fn list_mounts() -> Vec<MountInfo> {
                 available_bytes: available,
                 used_bytes: total.saturating_sub(available),
                 aliases: Vec::new(),
+                inodes_total,
+                inodes_free,
             })
         })
         .collect();
@@ -153,4 +170,28 @@ pub fn list_mounts() -> Vec<MountInfo> {
         folded.push(m);
     }
     folded
+}
+
+/// (total, free) inodes for the filesystem holding `path`, via statvfs.
+/// (0, 0) when the call fails.
+#[cfg(unix)]
+fn inode_counts(path: &std::path::Path) -> (u64, u64) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return (0, 0);
+    };
+    // SAFETY: statvfs only writes into `buf`; c_path is a valid C string.
+    unsafe {
+        let mut buf: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c_path.as_ptr(), &mut buf) != 0 {
+            return (0, 0);
+        }
+        #[allow(clippy::unnecessary_cast)]
+        (buf.f_files as u64, buf.f_ffree as u64)
+    }
+}
+
+#[cfg(not(unix))]
+fn inode_counts(_path: &std::path::Path) -> (u64, u64) {
+    (0, 0)
 }
