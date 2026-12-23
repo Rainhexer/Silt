@@ -81,6 +81,11 @@ any tab) opens one confirmation covering everything selected.
 Safe targets are bulk-selectable; Caution targets require per-item confirmation.
 Vim keys (`j/k/h/l`), 8 live-switchable themes (`t`/`T`).
 
+**Charts.** Next to the mounts, Directories charts whatever folder you're in:
+file types (donut, bars or strip), folders (pie), or the biggest single files
+(tiles or list). `v`/`V` or a click on the button switches view; the choice is
+saved as `[ui] chart`. Needs a window of roughly 100×26, or 56×36 stacked.
+
 ## Architecture
 
 ```

@@ -1,25 +1,144 @@
 //! Directories tab: mounts summary + ncdu-style drill-down of disk usage.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, ScanState};
 
-use super::{human, spinner, titled_block, usage_bar};
+use super::charts::{self, ChartMode};
+use super::theme::Theme;
+use super::{ellipsize, human, spinner, titled_block, usage_bar};
 
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+    app.chart_button.set(Rect::ZERO);
     let mounts_height = (app.mounts.len() as u16 + 2).min(8);
-    let [mounts_area, scan_area] = Layout::vertical([
-        Constraint::Length(mounts_height),
-        Constraint::Min(0),
-    ])
-    .areas(area);
+    let chart_height = if app.chart == ChartMode::Off { None } else { chart_height(area) };
 
-    render_mounts(frame, app, mounts_area);
+    let Some(chart_height) = chart_height else {
+        let [mounts_area, scan_area] =
+            Layout::vertical([Constraint::Length(mounts_height), Constraint::Min(0)]).areas(area);
+        render_mounts(frame, app, mounts_area);
+        if app.chart == ChartMode::Off {
+            charts::render_button(frame, app, mounts_area);
+        }
+        render_scan(frame, app, scan_area);
+        return;
+    };
+
+    // Chart to the right of the mounts; under them when the window is narrow.
+    let (mounts_area, chart_area, scan_area) = if area.width >= SIDE_BY_SIDE {
+        let [top, scan] =
+            Layout::vertical([Constraint::Length(chart_height), Constraint::Min(0)]).areas(area);
+        let chart_width = (area.width * 48 / 100).clamp(50, 84);
+        let [mounts, chart] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(chart_width)]).areas(top);
+        (mounts, chart, scan)
+    } else {
+        Layout::vertical([
+            Constraint::Length(mounts_height),
+            Constraint::Length(chart_height),
+            Constraint::Min(0),
+        ])
+        .areas::<3>(area)
+        .into()
+    };
+    if chart_area.height >= mounts_area.height && area.width >= SIDE_BY_SIDE {
+        render_mounts_roomy(frame, app, mounts_area);
+    } else {
+        render_mounts(frame, app, mounts_area);
+    }
+    charts::render(frame, app, chart_area);
     render_scan(frame, app, scan_area);
+}
+
+/// Narrowest window that fits mounts and chart next to each other.
+const SIDE_BY_SIDE: u16 = 100;
+
+/// Rows for the chart panel, or None when it would squeeze the folder list.
+fn chart_height(area: Rect) -> Option<u16> {
+    if area.width >= SIDE_BY_SIDE {
+        match area.height {
+            36.. => Some(14),
+            26.. => Some(12),
+            22.. => Some(10),
+            _ => None,
+        }
+    } else if area.width >= 56 && area.height >= 32 {
+        Some(10)
+    } else {
+        None
+    }
+}
+
+/// Mounts beside a chart: narrower but taller, so each gets a name row and a
+/// full-width capacity bar under it. Falls back to one row each when there are
+/// too many to fit.
+fn render_mounts_roomy(frame: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let block = titled_block(t, "Mounts");
+    let inner = block.inner(area);
+    let n = app.mounts.len();
+    let gap = usize::from(n * 3 <= inner.height as usize + 1);
+    if n * 2 > inner.height as usize {
+        return render_mounts(frame, app, area);
+    }
+    let bold = |c| Style::default().fg(c).add_modifier(Modifier::BOLD);
+    let width = inner.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    for m in &app.mounts {
+        let icon = if m.is_remote() { "☁ " } else { "  " };
+        let mut detail = format!("  {}", m.fs_type);
+        if m.is_remote() && !m.total_is_synthetic() {
+            detail.push_str(&format!("  on {} server", m.kind.label()));
+        }
+        if !m.aliases.is_empty() {
+            let names: Vec<String> = m.aliases.iter().map(|a| a.display().to_string()).collect();
+            detail.push_str(&format!("  shared with {}", names.join(", ")));
+        }
+        let name = ellipsize(&m.mount_point.display().to_string(), width.saturating_sub(12));
+        let room = width.saturating_sub(2 + name.chars().count());
+        lines.push(Line::from(vec![
+            Span::styled(icon, bold(t.dir)),
+            Span::styled(name, bold(t.text)),
+            Span::styled(ellipsize(&detail, room), Style::default().fg(t.faint)),
+        ]));
+        if m.total_is_synthetic() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} stored in {}", human(m.used_bytes), m.kind.label()),
+                    bold(t.dir),
+                ),
+                Span::styled("  (no size limit reported)", Style::default().fg(t.muted)),
+            ]));
+        } else {
+            let frac = m.used_fraction();
+            let color = capacity_color(t, frac);
+            let sizes = format!("  {} of {}", human(m.used_bytes), human(m.total_bytes));
+            let bar = width.saturating_sub(2 + 5 + sizes.chars().count() + 1).clamp(6, 40);
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(usage_bar(frac, bar), Style::default().fg(color)),
+                Span::styled(format!(" {:>3.0}%", frac * 100.0), bold(color)),
+                Span::styled(sizes, Style::default().fg(t.muted)),
+            ]));
+        }
+        lines.extend((0..gap).map(|_| Line::default()));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Risk color for how full a filesystem is.
+fn capacity_color(t: &Theme, frac: f64) -> Color {
+    if frac > 0.9 {
+        t.danger
+    } else if frac > 0.75 {
+        t.warn
+    } else {
+        t.safe
+    }
 }
 
 fn render_mounts(frame: &mut Frame, app: &App, area: Rect) {
@@ -55,13 +174,7 @@ fn render_mounts(frame: &mut Frame, app: &App, area: Rect) {
                 ));
             } else {
                 let frac = m.used_fraction();
-                let color = if frac > 0.9 {
-                    t.danger
-                } else if frac > 0.75 {
-                    t.warn
-                } else {
-                    t.safe
-                };
+                let color = capacity_color(t, frac);
                 spans.push(Span::styled(usage_bar(frac, 20), Style::default().fg(color)));
                 spans.push(Span::styled(
                     format!(" {:>3.0}%", frac * 100.0),

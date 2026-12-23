@@ -7,6 +7,7 @@
 //! are refreshed in place with [`rescan`].
 
 pub mod mounts;
+pub mod stats;
 pub mod tree;
 pub mod walker;
 

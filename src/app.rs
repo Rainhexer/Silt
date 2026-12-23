@@ -1,14 +1,16 @@
 //! Central application state and the TUI event loop.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::layout::{Position, Rect};
 use ratatui::DefaultTerminal;
 
 use crate::apps::{AppSort, InstalledApp};
@@ -16,10 +18,12 @@ use crate::config::Config;
 use crate::platform::SystemProfile;
 use crate::packages::{list_installed, Package, PkgSort};
 use crate::scanner::mounts::{list_mounts, MountInfo};
+use crate::scanner::stats::{self, TreeStats};
 use crate::scanner::{rescan, start_scan, tree, DirNode, ScanEntry, ScanEvent, ScanHandle, ScanOptions};
 use crate::snapshots::{self, Cutoff, Listing, RunErr, Source, PRESET_DAYS};
 use crate::targets::{build_registry, Category, CleanupTarget, RiskTier};
 use crate::ui;
+use crate::ui::charts::ChartMode;
 use crate::ui::theme::{self, Theme};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -126,6 +130,13 @@ pub struct Mark {
     pub is_dir: bool,
 }
 
+/// A chart tally running in the background.
+struct StatsJob {
+    root: PathBuf,
+    rx: Receiver<TreeStats>,
+    started: Instant,
+}
+
 /// (target id, computed size). Id "\0done" marks end of sizing.
 type SizingMsg = (String, u64);
 
@@ -195,6 +206,19 @@ pub struct App {
     /// Root of the scanned tree. Every drill-down level is a node of it, so
     /// navigating never rescans anything.
     scan_tree: Option<Arc<DirNode>>,
+    /// Chart shown beside the mounts, switched with `v` / `V` or its button.
+    pub chart: ChartMode,
+    /// Where the chart switch button was last drawn (empty = not on screen),
+    /// so a click can find it.
+    pub chart_button: Cell<Rect>,
+    /// File-kind totals and largest files of the folder they were tallied for.
+    stats: Option<(PathBuf, TreeStats)>,
+    stats_job: Option<StatsJob>,
+    /// Folder, size and finished-state the last tally covered; a mismatch
+    /// means it's stale.
+    stats_key: Option<(PathBuf, u64, bool)>,
+    /// Earliest moment to tally again while a scan keeps changing the sizes.
+    stats_next: Instant,
     /// Paths changed by cleanup, patched into the tree once no walk is
     /// running.
     dirty_paths: Vec<PathBuf>,
@@ -290,6 +314,7 @@ impl App {
         let targets = build_registry(&profile, &config);
         let theme = Theme::from_name(&config.ui.theme);
         let theme_idx = crate::ui::theme::index_of(&config.ui.theme);
+        let chart = ChartMode::from_name(&config.ui.chart);
         let (snap_tx, snap_rx) = std::sync::mpsc::channel();
         let snaps = snapshots::sources()
             .iter()
@@ -316,6 +341,12 @@ impl App {
             entries_visited: 0,
             scans: Vec::new(),
             scan_tree: None,
+            chart,
+            chart_button: Cell::new(Rect::ZERO),
+            stats: None,
+            stats_job: None,
+            stats_key: None,
+            stats_next: Instant::now(),
             dirty_paths: Vec::new(),
             cleanup_touched: Vec::new(),
             targets,
@@ -430,7 +461,10 @@ impl App {
                                 self.dragging = false;
                                 match self.selection {
                                     Some((a, b)) if a != b => copy = true,
-                                    _ => self.selection = None,
+                                    _ => {
+                                        self.selection = None;
+                                        self.handle_click(pos);
+                                    }
                                 }
                             }
                             _ => continue,
@@ -649,6 +683,57 @@ impl App {
         self.sync_level();
     }
 
+    /// Kind totals / largest files of the folder on screen, once tallied.
+    pub fn current_stats(&self) -> Option<&TreeStats> {
+        let level = self.scan_stack.last()?;
+        self.stats.as_ref().filter(|(root, _)| *root == level.root).map(|(_, s)| s)
+    }
+
+    /// Keep the chart data in step with the folder on screen. Tallying a full
+    /// disk's tree takes a noticeable fraction of a second, so it runs on its
+    /// own thread, one at a time, and is spaced out while a scan is running.
+    fn sync_stats(&mut self) {
+        if let Some(job) = &self.stats_job {
+            match job.rx.try_recv() {
+                Ok(stats) => {
+                    // Spend at most ~10% of the time tallying mid-scan, but
+                    // don't sit on an empty first result.
+                    let pause = if stats.total_bytes == 0 {
+                        Duration::ZERO
+                    } else {
+                        (job.started.elapsed() * 10).max(Duration::from_millis(500))
+                    };
+                    self.stats_next = Instant::now() + pause;
+                    self.stats = Some((job.root.clone(), stats));
+                    self.stats_job = None;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.stats_job = None,
+            }
+        }
+        if self.tab != Tab::Directories || self.chart == ChartMode::Off {
+            return;
+        }
+        let Some(level) = self.scan_stack.last() else { return };
+        let Some(node) = level.node.clone() else { return };
+        let key = (level.root.clone(), node.size(), node.is_complete());
+        if self.stats_key.as_ref() == Some(&key) {
+            return;
+        }
+        // Same folder, still filling: wait for the next slot. A different
+        // folder, or one that just finished, is tallied right away.
+        let still_filling = !key.2 && self.stats_key.as_ref().is_some_and(|k| k.0 == key.0);
+        if still_filling && Instant::now() < self.stats_next {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.stats_job = Some(StatsJob { root: key.0.clone(), rx, started: Instant::now() });
+        self.stats_key = Some(key);
+        std::thread::spawn(move || {
+            let _ = tx.send(stats::collect(&node));
+        });
+    }
+
     fn drain_channels(&mut self) {
         // Scan events. Sizes and listings are read straight from the tree in
         // `sync_level`; the channels only carry warnings and completion.
@@ -692,6 +777,7 @@ impl App {
             }
         }
         self.sync_level();
+        self.sync_stats();
 
         // Target sizing results.
         if let Some(rx) = &self.sizing_rx {
@@ -1050,7 +1136,7 @@ impl App {
         let name = theme::ORDER[self.theme_idx];
         self.theme = Theme::from_name(name);
         self.config.ui.theme = name.to_string();
-        match Config::save_theme(name) {
+        match Config::save_ui("theme", name) {
             Ok(()) => self.set_status(
                 StatusKind::Info,
                 format!("Theme: {}  (saved · t / T to keep browsing)", theme::label(name)),
@@ -1059,6 +1145,45 @@ impl App {
                 StatusKind::Warn,
                 format!("Theme: {} — couldn't save: {e}", theme::label(name)),
             ),
+        }
+    }
+
+    /// Step the Directories chart by `dir`, remember it, and name it in the
+    /// status line.
+    fn cycle_chart(&mut self, dir: isize) {
+        if self.chart != ChartMode::Off && self.chart_button.get().is_empty() {
+            self.set_status(
+                StatusKind::Warn,
+                "No room for charts — enlarge the terminal window to see them.",
+            );
+            return;
+        }
+        self.chart = self.chart.step(dir);
+        self.config.ui.chart = self.chart.name().to_string();
+        let title = self.chart.title();
+        match Config::save_ui("chart", self.chart.name()) {
+            Ok(()) => self.set_status(
+                StatusKind::Info,
+                format!("Chart: {title}  (saved · v / V to keep browsing)"),
+            ),
+            Err(e) => {
+                self.set_status(StatusKind::Warn, format!("Chart: {title} — couldn't save: {e}"))
+            }
+        }
+    }
+
+    /// A click without a drag: only the chart switch button reacts. Overlays
+    /// sit on top of it, so it's dead while one is open.
+    fn handle_click(&mut self, (x, y): (u16, u16)) {
+        let covered = self.confirm_pending
+            || self.show_help
+            || self.snap_picker.is_some()
+            || self.access_issue.is_some();
+        if self.tab == Tab::Directories
+            && !covered
+            && self.chart_button.get().contains(Position::new(x, y))
+        {
+            self.cycle_chart(1);
         }
     }
 
@@ -1084,6 +1209,14 @@ impl App {
             }
             KeyCode::Char('o') => {
                 self.reveal_current();
+                return;
+            }
+            KeyCode::Char('v') => {
+                self.cycle_chart(1);
+                return;
+            }
+            KeyCode::Char('V') => {
+                self.cycle_chart(-1);
                 return;
             }
             _ => {}

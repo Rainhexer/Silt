@@ -60,6 +60,8 @@ impl Default for CleanupConfig {
 pub struct UiConfig {
     pub theme: String,
     pub bar_chart_style: String,
+    /// Chart beside the mounts in the Directories tab (see `ui::charts`).
+    pub chart: String,
 }
 
 impl Default for UiConfig {
@@ -67,6 +69,7 @@ impl Default for UiConfig {
         UiConfig {
             theme: "dark".into(),
             bar_chart_style: "blocks".into(),
+            chart: "donut".into(),
         }
     }
 }
@@ -95,10 +98,10 @@ impl Config {
         expand_tilde(&self.scan.default_root)
     }
 
-    /// Persist the chosen theme to `[ui] theme` in config.toml, leaving every
-    /// other key, comment, and section the user wrote untouched. Creates the
-    /// file (and its directory) if absent.
-    pub fn save_theme(name: &str) -> Result<()> {
+    /// Persist `[ui] <key>` (theme, chart) in config.toml, leaving every other
+    /// key, comment, and section the user wrote untouched. Creates the file
+    /// (and its directory) if absent.
+    pub fn save_ui(key: &str, value: &str) -> Result<()> {
         let Some(path) = Self::path() else {
             return Ok(());
         };
@@ -107,18 +110,18 @@ impl Config {
                 .with_context(|| format!("creating config dir {}", parent.display()))?;
         }
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let updated = upsert_ui_theme(&existing, name);
+        let updated = upsert_ui(&existing, key, value);
         std::fs::write(&path, updated)
             .with_context(|| format!("writing config {}", path.display()))?;
         Ok(())
     }
 }
 
-/// Set `theme = "<name>"` inside the `[ui]` table of a TOML document, editing
+/// Set `<key> = "<value>"` inside the `[ui]` table of a TOML document, editing
 /// text in place: replace an existing key, else insert under an existing
 /// `[ui]` header, else append a fresh `[ui]` table.
-fn upsert_ui_theme(src: &str, name: &str) -> String {
-    let line = format!("theme = \"{name}\"");
+fn upsert_ui(src: &str, key: &str, value: &str) -> String {
+    let line = format!("{key} = \"{value}\"");
     let mut lines: Vec<String> = src.lines().map(String::from).collect();
     let mut in_ui = false;
     let mut ui_header: Option<usize> = None;
@@ -130,7 +133,8 @@ fn upsert_ui_theme(src: &str, name: &str) -> String {
             if in_ui {
                 ui_header = Some(i);
             }
-        } else if in_ui && trimmed.starts_with("theme") && trimmed[5..].trim_start().starts_with('=')
+        } else if in_ui
+            && trimmed.strip_prefix(key).is_some_and(|r| r.trim_start().starts_with('='))
         {
             lines[i] = line;
             return join_lines(&lines, src);
@@ -170,4 +174,22 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_edits_only_the_requested_ui_key() {
+        assert_eq!(upsert_ui("", "chart", "pie"), "[ui]\nchart = \"pie\"\n");
+        let src = "# mine\n[ui]\ntheme = \"green\"\n\n[scan]\nthreads = 4\n";
+        let added = upsert_ui(src, "chart", "pie");
+        assert_eq!(
+            added,
+            "# mine\n[ui]\nchart = \"pie\"\ntheme = \"green\"\n\n[scan]\nthreads = 4\n"
+        );
+        let changed = upsert_ui(&added, "chart", "bars");
+        assert_eq!(changed, added.replace("pie", "bars"));
+    }
 }

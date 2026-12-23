@@ -3,6 +3,7 @@
 
 mod apps_tab;
 mod cache_tab;
+pub mod charts;
 pub mod farewell;
 mod log_tab;
 mod overview;
@@ -349,6 +350,7 @@ fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             ("h/←", "back"),
             ("Space", "mark"),
             ("o", "file manager"),
+            ("v/V", "chart view"),
             ("r", "rescan"),
         ],
         Tab::Targets => vec![
@@ -704,6 +706,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         key("h / ← / ⌫", "back up one level"),
         key("g / G", "jump to top / bottom"),
         key("o", "open in file manager"),
+        key("v / V", "next / previous chart (or click its button)"),
         key("r", "rescan this directory"),
         Line::default(),
         section("Targets"),

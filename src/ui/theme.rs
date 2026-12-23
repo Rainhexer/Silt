@@ -31,6 +31,70 @@ pub fn index_of(name: &str) -> usize {
     ORDER.iter().position(|n| *n == name).unwrap_or(0)
 }
 
+// Chart hues, one per slot in fixed order. Checked for color-blind separation
+// between neighbors and contrast against each theme's own screen color; the
+// monochrome and blue-screen themes get tinted / lifted variants.
+
+/// Near-black screens.
+const CHART_DARK: [Color; 8] = [
+    Color::Rgb(51, 140, 237),
+    Color::Rgb(231, 102, 36),
+    Color::Rgb(0, 168, 136),
+    Color::Rgb(210, 142, 5),
+    Color::Rgb(226, 77, 139),
+    Color::Rgb(10, 172, 35),
+    Color::Rgb(152, 135, 239),
+    Color::Rgb(235, 98, 99),
+];
+
+/// White paper.
+const CHART_LIGHT: [Color; 8] = [
+    Color::Rgb(37, 125, 224),
+    Color::Rgb(244, 114, 48),
+    Color::Rgb(0, 184, 148),
+    Color::Rgb(242, 166, 0),
+    Color::Rgb(238, 127, 172),
+    Color::Rgb(0, 138, 23),
+    Color::Rgb(106, 76, 226),
+    Color::Rgb(236, 70, 71),
+];
+
+/// Leaning toward green phosphor.
+const CHART_GREEN: [Color; 8] = [
+    Color::Rgb(57, 150, 223),
+    Color::Rgb(216, 117, 47),
+    Color::Rgb(12, 175, 135),
+    Color::Rgb(192, 148, 15),
+    Color::Rgb(211, 95, 137),
+    Color::Rgb(21, 178, 46),
+    Color::Rgb(146, 146, 225),
+    Color::Rgb(219, 113, 102),
+];
+
+/// Leaning toward amber phosphor.
+const CHART_AMBER: [Color; 8] = [
+    Color::Rgb(70, 143, 220),
+    Color::Rgb(232, 109, 39),
+    Color::Rgb(24, 168, 129),
+    Color::Rgb(208, 140, 8),
+    Color::Rgb(227, 86, 132),
+    Color::Rgb(33, 172, 38),
+    Color::Rgb(161, 139, 222),
+    Color::Rgb(236, 105, 96),
+];
+
+/// Lifted to stand off a saturated blue screen.
+const CHART_ON_BLUE: [Color; 8] = [
+    Color::Rgb(102, 169, 242),
+    Color::Rgb(237, 140, 91),
+    Color::Rgb(64, 190, 166),
+    Color::Rgb(221, 170, 68),
+    Color::Rgb(233, 122, 168),
+    Color::Rgb(71, 193, 90),
+    Color::Rgb(178, 165, 243),
+    Color::Rgb(240, 137, 138),
+];
+
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     /// Identity color: active tab, selection background, primary keys.
@@ -50,6 +114,8 @@ pub struct Theme {
     pub safe: Color,
     pub warn: Color,
     pub danger: Color,
+    /// Categorical chart hues (never used for status or risk).
+    pub chart: [Color; 8],
     /// Full-screen background. `None` = the terminal is the canvas (dark/light);
     /// `Some` = a 16-bit machine's signature screen color, painted edge to edge.
     pub bg: Option<Color>,
@@ -81,6 +147,7 @@ impl Theme {
             safe: Color::Rgb(137, 201, 119),
             warn: Color::Rgb(232, 196, 104),
             danger: Color::Rgb(233, 109, 99),
+            chart: CHART_DARK,
             bg: None,
         }
     }
@@ -97,6 +164,7 @@ impl Theme {
             safe: Color::Rgb(52, 130, 40),
             warn: Color::Rgb(158, 120, 10),
             danger: Color::Rgb(178, 52, 44),
+            chart: CHART_LIGHT,
             bg: None,
         }
     }
@@ -116,6 +184,7 @@ impl Theme {
             safe: Color::Rgb(148, 224, 137),
             warn: Color::Rgb(214, 214, 120),
             danger: Color::Rgb(214, 128, 118),
+            chart: CHART_ON_BLUE,
             bg: Some(Color::Rgb(48, 38, 130)),
         }
     }
@@ -134,6 +203,7 @@ impl Theme {
             safe: Color::Rgb(196, 208, 96),
             warn: Color::Rgb(255, 200, 80),
             danger: Color::Rgb(255, 124, 72),
+            chart: CHART_AMBER,
             bg: Some(Color::Rgb(24, 15, 2)),
         }
     }
@@ -151,6 +221,7 @@ impl Theme {
             safe: Color::Rgb(150, 255, 160),
             warn: Color::Rgb(208, 255, 118),
             danger: Color::Rgb(255, 148, 118),
+            chart: CHART_GREEN,
             bg: Some(Color::Rgb(0, 18, 6)),
         }
     }
@@ -169,6 +240,7 @@ impl Theme {
             safe: Color::Rgb(96, 240, 180),
             warn: Color::Rgb(250, 246, 120),
             danger: Color::Rgb(255, 118, 150),
+            chart: CHART_DARK,
             bg: Some(Color::Rgb(8, 4, 14)),
         }
     }
@@ -186,6 +258,7 @@ impl Theme {
             safe: Color::Rgb(96, 232, 118),
             warn: Color::Rgb(255, 220, 82),
             danger: Color::Rgb(255, 104, 116),
+            chart: CHART_DARK,
             bg: Some(Color::Rgb(12, 10, 20)),
         }
     }
@@ -203,6 +276,7 @@ impl Theme {
             safe: Color::Rgb(122, 222, 142),
             warn: Color::Rgb(255, 192, 74),
             danger: Color::Rgb(255, 122, 112),
+            chart: CHART_ON_BLUE,
             bg: Some(Color::Rgb(0, 66, 150)),
         }
     }
